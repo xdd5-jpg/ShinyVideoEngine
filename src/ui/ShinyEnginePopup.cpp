@@ -150,7 +150,7 @@ void ShinyEnginePopup::onPickFile(CCObject*) {
 #endif
     async::spawn(
         file::pick(file::PickMode::OpenFile, opts),
-        [this](Result<std::optional<std::filesystem::path>> result) {
+        [this](file::PickResult result) {
             if (result.isErr()) {
                 m_statusLabel->setString("File picker error.");
                 return;
