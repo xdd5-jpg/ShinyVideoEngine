@@ -1,4 +1,4 @@
-name: Build & Test Shiny Video Engine
+name: Build, Test & Release Shiny Video Engine
 
 on:
   push:
@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [ main ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   test-core:
@@ -36,10 +39,14 @@ jobs:
           sdk: latest
           target: Android64
           combine: true
+      - name: Rename Android64 .geode artifact
+        run: |
+          mkdir -p dist
+          cp build*/*.geode dist/ShinyVideoEngine-Android64.geode
       - uses: actions/upload-artifact@v4
         with:
           name: ShinyVideoEngine-Android64
-          path: build*/*.geode
+          path: dist/ShinyVideoEngine-Android64.geode
 
   build-win64:
     needs: test-core
@@ -51,7 +58,28 @@ jobs:
           sdk: latest
           target: Win64
           combine: true
+      - name: Rename Win64 .geode artifact
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp build*/*.geode dist/ShinyVideoEngine-Win64.geode
       - uses: actions/upload-artifact@v4
         with:
           name: ShinyVideoEngine-Win64
-          path: build*/*.geode
+          path: dist/ShinyVideoEngine-Win64.geode
+
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [ build-android64, build-win64 ]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.1.0-${{ github.run_number }}
+          name: Shiny Video Engine v1.1.0 (Build ${{ github.run_number }})
+          files: |
+            artifacts/ShinyVideoEngine-Android64/ShinyVideoEngine-Android64.geode
+            artifacts/ShinyVideoEngine-Win64/ShinyVideoEngine-Win64.geode
