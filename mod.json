@@ -1,0 +1,41 @@
+{
+  "geode": "4.4.0",
+  "gd": {
+    "win": "2.2074",
+    "android": "2.2074",
+    "mac": "2.2074"
+  },
+  "id": "shiny.video-engine",
+  "name": "Shiny Video Engine",
+  "version": "v1.0.0",
+  "developer": "Shiny",
+  "description": "Advanced media-to-Geometry Dash animated screen engine with 5 quality tiers (LOW to MAX), temporal delta compression, long-video chunking, and verified .gmd export.",
+  "tags": [
+    "editor",
+    "offline",
+    "enhancement",
+    "utility",
+    "interface"
+  ],
+  "settings": {
+    "default-quality": {
+      "type": "string",
+      "name": "Default Quality Tier",
+      "description": "Default conversion quality preset (LOW, MEDIUM, HIGH, ULTRA, MAX)",
+      "default": "MEDIUM",
+      "one-of": ["LOW", "MEDIUM", "HIGH", "ULTRA", "MAX"]
+    },
+    "use-spawn-clock": {
+      "type": "bool",
+      "name": "Use Spawn-Delay Clock",
+      "description": "Drives playback via Spawn Trigger delays so animation plays even while stationary.",
+      "default": true
+    },
+    "auto-split-levels": {
+      "type": "bool",
+      "name": "Auto-Split Long Videos",
+      "description": "Automatically splits exports into multiple .gmd parts if object/group budgets are exceeded.",
+      "default": true
+    }
+  }
+}

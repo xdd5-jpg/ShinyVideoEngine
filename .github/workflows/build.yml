@@ -1,0 +1,33 @@
+name: Build Geode Mod (.geode)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-android64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: geode-sdk/build-geode-mod@main
+        with:
+          target: Android64
+          combine: true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ShinyVideoEngine-Android64
+          path: build*/*.geode
+
+  build-win64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: geode-sdk/build-geode-mod@main
+        with:
+          target: Win64
+          combine: true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ShinyVideoEngine-Win64
+          path: build*/*.geode

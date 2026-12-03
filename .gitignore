@@ -1,0 +1,7 @@
+build/
+build-*/
+*.o
+*.so
+*.dll
+*.geode
+.DS_Store
