@@ -1,17 +1,39 @@
-name: Build Geode Mod (.geode)
+name: Build & Test Shiny Video Engine
 
 on:
   push:
     branches: [ main ]
+  pull_request:
+    branches: [ main ]
   workflow_dispatch:
 
 jobs:
+  test-core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build & media test dependencies
+        run: sudo apt-get update && sudo apt-get install -y zlib1g-dev ffmpeg
+      - name: Build & Run C++20/23 Core Test Suite
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Isrc \
+            tests/test_shiny_engine.cpp \
+            src/core/color_quantizer.cpp \
+            src/core/frame_processor.cpp \
+            src/core/media_decoder.cpp \
+            src/core/gd_level.cpp \
+            src/core/engine.cpp \
+            -lz -o test_shiny_engine
+          ./test_shiny_engine
+
   build-android64:
+    needs: test-core
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: geode-sdk/build-geode-mod@main
         with:
+          sdk: latest
           target: Android64
           combine: true
       - uses: actions/upload-artifact@v4
@@ -20,11 +42,13 @@ jobs:
           path: build*/*.geode
 
   build-win64:
+    needs: test-core
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: geode-sdk/build-geode-mod@main
         with:
+          sdk: latest
           target: Win64
           combine: true
       - uses: actions/upload-artifact@v4

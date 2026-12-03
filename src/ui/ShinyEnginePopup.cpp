@@ -8,7 +8,7 @@ namespace fs = std::filesystem;
 
 ShinyEnginePopup* ShinyEnginePopup::create() {
     auto ret = new ShinyEnginePopup();
-    if (ret && ret->initAnchored(440.f, 290.f)) {
+    if (ret && ret->init()) {
         ret->autorelease();
         return ret;
     }
@@ -28,7 +28,8 @@ void ShinyEnginePopup::onClose(CCObject* sender) {
     Popup::onClose(sender);
 }
 
-bool ShinyEnginePopup::setup() {
+bool ShinyEnginePopup::init() {
+    if (!Popup::init(440.f, 290.f)) return false;
     this->setTitle("SHINY VIDEO ENGINE");
 
     auto win = m_mainLayer->getContentSize();
@@ -142,19 +143,28 @@ void ShinyEnginePopup::onSelectTier(CCObject* sender) {
 
 void ShinyEnginePopup::onPickFile(CCObject*) {
     file::FilePickOptions opts;
-    opts.filters = {{ "Media Files", { "*.mp4", "*.gif", "*.png", "*.bmp", "*.ppm", "*.y4m", "*.mov", "*.mkv" } }};
-    m_pickListener.bind([this](Task<Result<std::filesystem::path>>::Event* ev) {
-        if (auto res = ev->getValue()) {
-            if (res->isErr()) {
+#ifdef GEODE_IS_ANDROID
+    opts.filters = {{ "Media Files (Android)", { "*.mp4", "*.mkv", "*.webm", "*.mov", "*.gif", "*.png", "*.bmp", "*.ppm", "*.y4m" } }};
+#else
+    opts.filters = {{ "Media Files", { "*.mp4", "*.mkv", "*.webm", "*.mov", "*.avi", "*.gif", "*.png", "*.jpg", "*.jpeg", "*.webp", "*.bmp", "*.ppm", "*.y4m" } }};
+#endif
+    async::spawn(
+        file::pick(file::PickMode::OpenFile, opts),
+        [this](Result<std::optional<std::filesystem::path>> result) {
+            if (result.isErr()) {
+                m_statusLabel->setString("File picker error.");
+                return;
+            }
+            auto opt = result.unwrap();
+            if (!opt) {
                 m_statusLabel->setString("File selection cancelled.");
                 return;
             }
-            m_config.inputPath = res->unwrap().string();
+            m_config.inputPath = opt.value().string();
             m_fileLabel->setString(fs::path(m_config.inputPath).filename().string().c_str());
             refreshMediaAndEstimate();
         }
-    });
-    m_pickListener.setFilter(file::pick(file::PickMode::OpenFile, opts));
+    );
 }
 
 void ShinyEnginePopup::refreshMediaAndEstimate() {

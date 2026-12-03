@@ -1,15 +1,15 @@
 {
-  "geode": "4.4.0",
+  "geode": "6.0.0",
   "gd": {
-    "win": "2.2074",
-    "android": "2.2074",
-    "mac": "2.2074"
+    "win": "2.2091",
+    "android": "2.2091",
+    "mac": "2.2091"
   },
   "id": "shiny.video-engine",
   "name": "Shiny Video Engine",
-  "version": "v1.0.0",
+  "version": "v1.1.0",
   "developer": "Shiny",
-  "description": "Advanced media-to-Geometry Dash animated screen engine with 5 quality tiers (LOW to MAX), temporal delta compression, long-video chunking, and verified .gmd export.",
+  "description": "Advanced media-to-Geometry Dash animated screen engine with 5 quality tiers (LOW to MAX), zero-overdraw tile delta compression, long-video chunking, and verified .gmd export.",
   "tags": [
     "editor",
     "offline",

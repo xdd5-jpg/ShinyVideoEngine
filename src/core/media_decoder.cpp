@@ -8,6 +8,18 @@
 #include <sstream>
 #include <zlib.h>
 
+
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <mferror.h>
+#include <wincodec.h>
+#include <propvarutil.h>
+#endif
+
 #ifdef __ANDROID__
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaExtractor.h>
@@ -1096,6 +1108,206 @@ private:
 };
 #endif
 
+
+#ifdef _WIN32
+namespace {
+std::wstring toWide(const std::string& s) {
+    if (s.empty()) return L"";
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+    std::wstring w(n, 0);
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), w.data(), n);
+    return w;
+}
+}
+
+// Native Windows Imaging Component (WIC) decoder for JPG, JPEG, WebP, PNG, BMP without external FFmpeg
+bool decodeWICImage(const std::string& path, FrameRGBA& out, std::string& err) {
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool didInit = SUCCEEDED(hr);
+    IWICImagingFactory* factory = nullptr;
+    hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
+    if (FAILED(hr) || !factory) {
+        if (didInit) CoUninitialize();
+        err = "WIC factory creation failed";
+        return false;
+    }
+
+    IWICBitmapDecoder* decoder = nullptr;
+    std::wstring wpath = toWide(path);
+    hr = factory->CreateDecoderFromFilename(wpath.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder);
+    if (FAILED(hr) || !decoder) {
+        factory->Release();
+        if (didInit) CoUninitialize();
+        err = "WIC failed to open image: " + path;
+        return false;
+    }
+
+    IWICBitmapFrameDecode* frame = nullptr;
+    hr = decoder->GetFrame(0, &frame);
+    if (SUCCEEDED(hr) && frame) {
+        UINT w = 0, h = 0;
+        frame->GetSize(&w, &h);
+        IWICFormatConverter* conv = nullptr;
+        hr = factory->CreateFormatConverter(&conv);
+        if (SUCCEEDED(hr) && conv) {
+            hr = conv->Initialize(frame, GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom);
+            if (SUCCEEDED(hr) && w > 0 && h > 0) {
+                out.width = static_cast<int>(w);
+                out.height = static_cast<int>(h);
+                out.pixels.resize(static_cast<size_t>(w) * h * 4);
+                hr = conv->CopyPixels(nullptr, w * 4, static_cast<UINT>(out.pixels.size()), out.pixels.data());
+            }
+            conv->Release();
+        }
+        frame->Release();
+    }
+    decoder->Release();
+    factory->Release();
+    if (didInit) CoUninitialize();
+    if (FAILED(hr) || !out.valid()) {
+        err = "WIC pixel conversion failed";
+        return false;
+    }
+    return true;
+}
+
+// Native Windows Media Foundation (IMFSourceReader) streaming video decoder for MP4/MOV/AVI/WMV
+class WindowsMediaFoundationStream : public IMediaStream {
+public:
+    ~WindowsMediaFoundationStream() override {
+        if (reader_) reader_->Release();
+        if (mfStarted_) MFShutdown();
+        if (comInit_) CoUninitialize();
+    }
+
+    bool open(const std::string& path, double fallbackFps, std::string& err) {
+        comInit_ = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+        if (FAILED(MFStartup(MF_VERSION))) {
+            err = "MFStartup failed";
+            return false;
+        }
+        mfStarted_ = true;
+
+        IMFAttributes* attrs = nullptr;
+        MFCreateAttributes(&attrs, 1);
+        if (attrs) attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+
+        std::wstring wpath = toWide(path);
+        HRESULT hr = MFCreateSourceReaderFromURL(wpath.c_str(), attrs, &reader_);
+        if (attrs) attrs->Release();
+        if (FAILED(hr) || !reader_) {
+            err = "Media Foundation cannot open video: " + path;
+            return false;
+        }
+
+        IMFMediaType* outType = nullptr;
+        MFCreateMediaType(&outType);
+        outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+        hr = reader_->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, outType);
+        outType->Release();
+        if (FAILED(hr)) {
+            err = "Media Foundation RGB32 configuration failed";
+            return false;
+        }
+
+        IMFMediaType* curType = nullptr;
+        UINT32 w = 0, h = 0, fpsNum = 30, fpsDen = 1;
+        if (SUCCEEDED(reader_->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &curType)) && curType) {
+            MFGetAttributeSize(curType, MF_MT_FRAME_SIZE, &w, &h);
+            MFGetAttributeRatio(curType, MF_MT_FRAME_RATE, &fpsNum, &fpsDen);
+            curType->Release();
+        }
+        if (w == 0 || h == 0) {
+            err = "Invalid video dimensions from Media Foundation";
+            return false;
+        }
+
+        double fps = (fpsDen > 0 && fpsNum > 0) ? (static_cast<double>(fpsNum) / fpsDen)
+                                                : (fallbackFps > 0.0 ? fallbackFps : 30.0);
+        double durSec = 0.0;
+        PROPVARIANT var{};
+        PropVariantInit(&var);
+        if (SUCCEEDED(reader_->GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE, MF_PD_DURATION, &var))) {
+            if (var.vt == VT_UI8) durSec = static_cast<double>(var.uhVal.QuadPart) / 1e7;
+            PropVariantClear(&var);
+        }
+
+        info_.path = path;
+        info_.type = MediaType::VIDEO_STREAM;
+        info_.width = static_cast<int>(w);
+        info_.height = static_cast<int>(h);
+        info_.sourceFps = fps;
+        info_.durationSec = durSec;
+        info_.estimatedFrames = std::max(1, static_cast<int>(std::round(durSec * fps)));
+        info_.formatLabel = "WindowsMF";
+        return true;
+    }
+
+    MediaInfo info() const override { return info_; }
+    bool seekToFrame(int frameIndex) override {
+        if (!reader_) return false;
+        PROPVARIANT var{};
+        PropVariantInit(&var);
+        var.vt = VT_I8;
+        var.hVal.QuadPart = static_cast<LONGLONG>((frameIndex / std::max(1.0, info_.sourceFps)) * 1e7);
+        HRESULT hr = reader_->SetCurrentPosition(GUID_NULL, var);
+        PropVariantClear(&var);
+        index_ = frameIndex;
+        return SUCCEEDED(hr);
+    }
+    int currentFrameIndex() const override { return index_; }
+    bool nextFrame(FrameRGBA& outFrame) override {
+        if (!reader_) return false;
+        DWORD flags = 0;
+        LONGLONG ts = 0;
+        IMFSample* sample = nullptr;
+        HRESULT hr = reader_->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr, &flags, &ts, &sample);
+        if (FAILED(hr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM) || !sample) {
+            if (sample) sample->Release();
+            return false;
+        }
+
+        IMFMediaBuffer* buf = nullptr;
+        hr = sample->ConvertToContiguousBuffer(&buf);
+        if (SUCCEEDED(hr) && buf) {
+            BYTE* ptr = nullptr;
+            DWORD maxLen = 0, curLen = 0;
+            if (SUCCEEDED(buf->Lock(&ptr, &maxLen, &curLen)) && ptr) {
+                int w = info_.width, h = info_.height;
+                size_t need = static_cast<size_t>(w) * h * 4;
+                if (curLen >= need) {
+                    outFrame.width = w;
+                    outFrame.height = h;
+                    outFrame.timestampSec = static_cast<double>(ts) / 1e7;
+                    outFrame.durationSec = 1.0 / std::max(1.0, info_.sourceFps);
+                    outFrame.pixels.resize(need);
+                    // MF RGB32 is BGRA; convert to RGBA
+                    for (int i = 0; i < w * h; ++i) {
+                        outFrame.pixels[i * 4 + 0] = ptr[i * 4 + 2];
+                        outFrame.pixels[i * 4 + 1] = ptr[i * 4 + 1];
+                        outFrame.pixels[i * 4 + 2] = ptr[i * 4 + 0];
+                        outFrame.pixels[i * 4 + 3] = 255;
+                    }
+                    index_++;
+                }
+                buf->Unlock();
+            }
+            buf->Release();
+        }
+        sample->Release();
+        return outFrame.valid();
+    }
+
+private:
+    MediaInfo info_;
+    IMFSourceReader* reader_ = nullptr;
+    bool comInit_ = false;
+    bool mfStarted_ = false;
+    int index_ = 0;
+};
+#endif
+
 } // namespace
 
 bool probeMedia(const std::string& path, MediaInfo& outInfo, std::string& outError) {
@@ -1135,7 +1347,35 @@ std::unique_ptr<IMediaStream> openMediaStream(
             if (amc->open(path, fallbackFps, outError)) return amc;
             return nullptr;
         }
-#elif !defined(_WIN32)
+        outError = "JPG/WebP not natively supported on Android without external decoder; use PNG, GIF, BMP, MP4, MKV, WebM, or MOV.";
+        return nullptr;
+#elif defined(_WIN32)
+        if (ext == ".jpg" || ext == ".jpeg" || ext == ".webp") {
+            class WicStaticStream : public IMediaStream {
+            public:
+                bool open(const std::string& p, std::string& e) {
+                    if (!decodeWICImage(p, f_, e)) return false;
+                    info_.path = p; info_.type = MediaType::IMAGE_STATIC;
+                    info_.width = f_.width; info_.height = f_.height;
+                    info_.sourceFps = 1.0; info_.estimatedFrames = 1; info_.formatLabel = "WIC";
+                    return true;
+                }
+                MediaInfo info() const override { return info_; }
+                bool seekToFrame(int i) override { idx_ = (i == 0) ? 0 : 1; return true; }
+                int currentFrameIndex() const override { return idx_; }
+                bool nextFrame(FrameRGBA& o) override { if (idx_ > 0) return false; o = f_; idx_ = 1; return true; }
+            private:
+                MediaInfo info_; FrameRGBA f_; int idx_ = 0;
+            };
+            auto ws = std::make_unique<WicStaticStream>();
+            if (ws->open(path, outError)) return ws;
+            return nullptr;
+        } else {
+            auto wmf = std::make_unique<WindowsMediaFoundationStream>();
+            if (wmf->open(path, fallbackFps, outError)) return wmf;
+            return nullptr;
+        }
+#else
         auto ffp = std::make_unique<FFmpegPipeStream>();
         if (ffp->open(path, fallbackFps, outError)) return ffp;
         return nullptr;

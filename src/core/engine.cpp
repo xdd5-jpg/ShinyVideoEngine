@@ -259,7 +259,7 @@ ConversionStats ShinyEngine::convert(
             return stats;
         }
 
-        if (media.type != MediaType::IMAGE_STATIC && media.estimatedFrames > 1) {
+        if (media.type != MediaType::IMAGE_STATIC && media.estimatedFrames > 1 && outFps + 1e-3 < std::max(1.0, media.sourceFps)) {
             if (rawFrame.timestampSec + 1e-5 < nextSampleTime && srcIdx > 0) {
                 srcIdx++;
                 if (srcIdx % prof.chunkFrames == 0) {

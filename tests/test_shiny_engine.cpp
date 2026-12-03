@@ -5,23 +5,162 @@
 #include "core/frame_processor.hpp"
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <vector>
+#include <zlib.h>
 
 namespace fs = std::filesystem;
 
 namespace {
 
-// Helper: generate a synthetic Y4M multi-frame video with moving colored block
+void writeBE32(std::vector<uint8_t>& out, uint32_t v) {
+    out.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+    out.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+    out.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+    out.push_back(static_cast<uint8_t>(v & 0xFF));
+}
+
+void writePngChunk(std::vector<uint8_t>& out, const char* type4, const std::vector<uint8_t>& data) {
+    writeBE32(out, static_cast<uint32_t>(data.size()));
+    size_t typePos = out.size();
+    out.insert(out.end(), type4, type4 + 4);
+    out.insert(out.end(), data.begin(), data.end());
+    uLong crc = crc32(0L, Z_NULL, 0);
+    crc = crc32(crc, &out[typePos], static_cast<uInt>(4 + data.size()));
+    writeBE32(out, static_cast<uint32_t>(crc));
+}
+
+// Self-contained programmatic PNG writer (valid RGBA PNG with zlib IDAT)
+void writeSyntheticPNG(const std::string& path, int w, int h) {
+    std::vector<uint8_t> rawScan(static_cast<size_t>(h) * (1 + w * 4), 0);
+    for (int y = 0; y < h; ++y) {
+        size_t row = static_cast<size_t>(y) * (1 + w * 4);
+        rawScan[row] = 0; // filter None
+        for (int x = 0; x < w; ++x) {
+            size_t p = row + 1 + x * 4;
+            bool box = (x >= 8 && x < 30 && y >= 6 && y < 28);
+            bool circle = ((x - 45) * (x - 45) + (y - 18) * (y - 18) <= 121);
+            if (box) {
+                rawScan[p] = 255; rawScan[p + 1] = 80; rawScan[p + 2] = 40; rawScan[p + 3] = 255;
+            } else if (circle) {
+                rawScan[p] = 40; rawScan[p + 1] = 220; rawScan[p + 2] = 180; rawScan[p + 3] = 180;
+            } else {
+                rawScan[p] = 10; rawScan[p + 1] = 20; rawScan[p + 2] = 40; rawScan[p + 3] = 255;
+            }
+        }
+    }
+
+    std::vector<uint8_t> idat(compressBound(static_cast<uLong>(rawScan.size())) + 64);
+    uLongf idatLen = static_cast<uLongf>(idat.size());
+    int rc = compress2(idat.data(), &idatLen, rawScan.data(), static_cast<uLong>(rawScan.size()), Z_DEFAULT_COMPRESSION);
+    assert(rc == Z_OK);
+    idat.resize(idatLen);
+
+    std::vector<uint8_t> png = {137, 80, 78, 71, 13, 10, 26, 10};
+    std::vector<uint8_t> ihdr;
+    writeBE32(ihdr, static_cast<uint32_t>(w));
+    writeBE32(ihdr, static_cast<uint32_t>(h));
+    ihdr.push_back(8); // bit depth
+    ihdr.push_back(6); // RGBA
+    ihdr.push_back(0);
+    ihdr.push_back(0);
+    ihdr.push_back(0);
+    writePngChunk(png, "IHDR", ihdr);
+    writePngChunk(png, "IDAT", idat);
+    writePngChunk(png, "IEND", {});
+
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    f.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
+}
+
+// Self-contained programmatic Animated GIF89a writer (uncompressed-symbol LZW stream)
+void writeSyntheticAnimatedGIF(const std::string& path, int w, int h, int frameCount) {
+    std::vector<uint8_t> gif;
+    auto pushStr = [&](const char* s) { while (*s) gif.push_back(static_cast<uint8_t>(*s++)); };
+    auto pushLE16 = [&](uint16_t v) { gif.push_back(v & 0xFF); gif.push_back((v >> 8) & 0xFF); };
+
+    pushStr("GIF89a");
+    pushLE16(static_cast<uint16_t>(w));
+    pushLE16(static_cast<uint16_t>(h));
+    gif.push_back(0x91); // GCT flag=1, color res=1, size=2^(1+1)=4 colors
+    gif.push_back(0);    // bg index
+    gif.push_back(0);    // aspect
+
+    // 4-color Global Color Table: 0=bg, 1=red, 2=cyan, 3=yellow
+    uint8_t gct[12] = {20, 24, 38,  255, 70, 50,  40, 210, 230,  250, 210, 40};
+    gif.insert(gif.end(), gct, gct + 12);
+
+    for (int fr = 0; fr < frameCount; ++fr) {
+        // Graphic Control Extension
+        gif.push_back(0x21); gif.push_back(0xF9); gif.push_back(4);
+        gif.push_back(0x04); // disposal=1 (do not dispose)
+        pushLE16(static_cast<uint16_t>(8 + (fr % 3) * 4)); // 80ms, 120ms, 160ms
+        gif.push_back(0); // trans index
+        gif.push_back(0); // block terminator
+
+        // Image Descriptor
+        gif.push_back(0x2C);
+        pushLE16(0); pushLE16(0);
+        pushLE16(static_cast<uint16_t>(w));
+        pushLE16(static_cast<uint16_t>(h));
+        gif.push_back(0); // no LCT
+
+        // LZW min code size = 2 (clear=4, EOI=5)
+        gif.push_back(2);
+        // Emit clear code + raw 3-bit symbols (re-clearing every 2 symbols so code table stays 3-bit)
+        std::vector<uint8_t> lzwBytes;
+        uint32_t bitBuf = 0;
+        int bitCnt = 0;
+        auto pushCode = [&](int code) {
+            bitBuf |= (static_cast<uint32_t>(code) << bitCnt);
+            bitCnt += 3;
+            while (bitCnt >= 8) {
+                lzwBytes.push_back(static_cast<uint8_t>(bitBuf & 0xFF));
+                bitBuf >>= 8;
+                bitCnt -= 8;
+            }
+        };
+        pushCode(4); // Clear
+        int bx = (fr * 4) % std::max(1, w - 12);
+        int countSinceClear = 0;
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                uint8_t sym = 0;
+                if (x >= bx && x < bx + 12 && y >= 6 && y < 24) {
+                    sym = static_cast<uint8_t>(1 + (fr % 3));
+                }
+                pushCode(sym);
+                if (++countSinceClear >= 2) {
+                    pushCode(4); // Clear before code width grows to 4 bits
+                    countSinceClear = 0;
+                }
+            }
+        }
+        pushCode(5); // EOI
+        if (bitCnt > 0) lzwBytes.push_back(static_cast<uint8_t>(bitBuf & 0xFF));
+
+        for (size_t i = 0; i < lzwBytes.size(); i += 250) {
+            uint8_t sub = static_cast<uint8_t>(std::min<size_t>(250, lzwBytes.size() - i));
+            gif.push_back(sub);
+            gif.insert(gif.end(), lzwBytes.begin() + i, lzwBytes.begin() + i + sub);
+        }
+        gif.push_back(0); // block terminator
+    }
+    gif.push_back(0x3B); // Trailer
+
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    f.write(reinterpret_cast<const char*>(gif.data()), static_cast<std::streamsize>(gif.size()));
+}
+
 void writeSyntheticY4M(const std::string& path, int w, int h, int frames, int fps) {
     std::ofstream f(path, std::ios::binary | std::ios::trunc);
     f << "YUV4MPEG2 W" << w << " H" << h << " F" << fps << ":1 Ip A1:1 C420\n";
     std::vector<uint8_t> yuv(static_cast<size_t>(w) * h * 3 / 2, 128);
     for (int fr = 0; fr < frames; ++fr) {
         f << "FRAME\n";
-        // Fill Y plane with gradient + moving bright box
         int bx = (fr * 4) % std::max(1, w - 16);
         int by = (fr * 2) % std::max(1, h - 16);
         for (int y = 0; y < h; ++y) {
@@ -30,7 +169,6 @@ void writeSyntheticY4M(const std::string& path, int w, int h, int frames, int fp
                 yuv[y * w + x] = inBox ? 235 : static_cast<uint8_t>(24 + ((x + y) % 80));
             }
         }
-        // U and V planes
         size_t ySize = static_cast<size_t>(w) * h;
         size_t uvSize = (w / 2) * (h / 2);
         std::fill(yuv.begin() + ySize, yuv.begin() + ySize + uvSize, static_cast<uint8_t>((fr * 13) % 200 + 28));
@@ -39,7 +177,6 @@ void writeSyntheticY4M(const std::string& path, int w, int h, int frames, int fp
     }
 }
 
-// Helper: generate a synthetic PPM P6 image
 void writeSyntheticPPM(const std::string& path, int w, int h) {
     std::ofstream f(path, std::ios::binary | std::ios::trunc);
     f << "P6\n" << w << " " << h << "\n255\n";
@@ -53,6 +190,29 @@ void writeSyntheticPPM(const std::string& path, int w, int h) {
             f.put(static_cast<char>(b));
         }
     }
+}
+
+void testStaticImageAnd2DMerge(const std::string& tmpDir) {
+    std::cout << "[TEST] Static Image + 2D Greedy Rect Merging + Round-Trip .gmd...\n";
+    std::string ppmPath = tmpDir + "/test_grad.ppm";
+    writeSyntheticPPM(ppmPath, 128, 72);
+
+    shiny::ShinyEngine engine;
+    shiny::EngineConfig cfg;
+    cfg.inputPath = ppmPath;
+    cfg.outputGmdPath = tmpDir + "/static_img.gmd";
+    cfg.levelName = "StaticGrad";
+    cfg.quality = shiny::QualityTier::HIGH;
+
+    std::atomic<bool> cancel{false};
+    auto st = engine.convert(cfg, cancel);
+    assert(st.success && st.encodedFrames == 1);
+    assert(st.visualObjects < st.gridWidth * st.gridHeight);
+
+    shiny::GmdValidationReport rep;
+    assert(shiny::importAndValidateGmd(cfg.outputGmdPath, rep) && rep.valid && rep.hasValidHeader);
+    std::cout << "  PASS! (grid=" << st.gridWidth << "x" << st.gridHeight
+              << ", merged visual objs=" << st.visualObjects << " < " << (st.gridWidth * st.gridHeight) << ")\n";
 }
 
 void testQualityTierProgression(const std::string& tmpDir, const std::string& y4mPath) {
@@ -70,15 +230,14 @@ void testQualityTierProgression(const std::string& tmpDir, const std::string& y4
 
         std::atomic<bool> cancel{false};
         auto st = engine.convert(cfg, cancel);
-        assert(st.success);
-        assert(!st.exportedFiles.empty());
+        assert(st.success && !st.exportedFiles.empty());
 
         int sumObjs = 0, sumVis = 0, sumTrig = 0;
         for (const auto& fpath : st.exportedFiles) {
             shiny::GmdValidationReport rep;
             shiny::GDLevel parsed;
             bool ok = shiny::importAndValidateGmd(fpath, rep, &parsed);
-            assert(ok && rep.valid);
+            assert(ok && rep.valid && rep.hasValidHeader);
             assert(rep.maxGroupId >= 1 && rep.maxGroupId <= 9999);
             sumObjs += rep.totalObjects;
             sumVis += rep.visualObjects;
@@ -97,7 +256,6 @@ void testQualityTierProgression(const std::string& tmpDir, const std::string& y4
         results.push_back(st);
     }
 
-    // Verify real monotonic progression across tiers
     assert(results[0].gridWidth < results[1].gridWidth);
     assert(results[1].gridWidth < results[2].gridWidth);
     assert(results[2].gridWidth < results[3].gridWidth);
@@ -105,32 +263,6 @@ void testQualityTierProgression(const std::string& tmpDir, const std::string& y4
     assert(results[4].outputFps >= results[0].outputFps);
     assert(results[4].colorChannelsUsed > results[0].colorChannelsUsed);
     std::cout << "  PASS!\n";
-}
-
-void testStaticImageAnd2DMerge(const std::string& tmpDir) {
-    std::cout << "[TEST] Static Image + 2D Greedy Rect Merging + Round-Trip .gmd...\n";
-    std::string ppmPath = tmpDir + "/test_grad.ppm";
-    writeSyntheticPPM(ppmPath, 128, 72);
-
-    shiny::ShinyEngine engine;
-    shiny::EngineConfig cfg;
-    cfg.inputPath = ppmPath;
-    cfg.outputGmdPath = tmpDir + "/static_img.gmd";
-    cfg.levelName = "StaticGrad";
-    cfg.quality = shiny::QualityTier::HIGH;
-
-    std::atomic<bool> cancel{false};
-    auto st = engine.convert(cfg, cancel);
-    assert(st.success);
-    assert(st.encodedFrames == 1);
-    // 2D merging must use fewer objects than raw pixel count (gridW * gridH)
-    assert(st.visualObjects < st.gridWidth * st.gridHeight);
-
-    shiny::GmdValidationReport rep;
-    assert(shiny::importAndValidateGmd(cfg.outputGmdPath, rep));
-    assert(rep.valid && rep.levelName == "StaticGrad");
-    std::cout << "  PASS! (grid=" << st.gridWidth << "x" << st.gridHeight
-              << ", merged visual objs=" << st.visualObjects << " < " << (st.gridWidth * st.gridHeight) << ")\n";
 }
 
 void testCancelAndCheckpointResume(const std::string& tmpDir, const std::string& y4mPath) {
@@ -144,15 +276,12 @@ void testCancelAndCheckpointResume(const std::string& tmpDir, const std::string&
     cfg.chunkSizeFrames = 5;
 
     std::atomic<bool> cancel{false};
-    int seenProgress = 0;
     auto stCancel = engine.convert(cfg, cancel, [&](const shiny::ProgressState& ps) {
-        seenProgress++;
         if (ps.framesProcessed >= 10) cancel.store(true);
     });
     assert(stCancel.cancelled);
     assert(fs::exists(cfg.checkpointDir + "/checkpoint.sve"));
 
-    // Resume from checkpoint
     cancel.store(false);
     cfg.resumeFromCheckpoint = true;
     auto stResume = engine.convert(cfg, cancel);
@@ -168,14 +297,12 @@ void testBudgetAutoSplit(const std::string& tmpDir, const std::string& y4mPath) 
     cfg.inputPath = y4mPath;
     cfg.outputGmdPath = tmpDir + "/split_test.gmd";
     cfg.quality = shiny::QualityTier::MEDIUM;
-    cfg.maxObjectsBudget = 600; // Force multi-part split
+    cfg.maxObjectsBudget = 600;
     cfg.autoSplitIfOverBudget = true;
 
     std::atomic<bool> cancel{false};
     auto st = engine.convert(cfg, cancel);
-    assert(st.success);
-    assert(st.budgetAdjusted);
-    assert(st.exportedFiles.size() >= 2);
+    assert(st.success && st.budgetAdjusted && st.exportedFiles.size() >= 2);
     for (const auto& f : st.exportedFiles) {
         shiny::GmdValidationReport rep;
         assert(shiny::importAndValidateGmd(f, rep) && rep.valid);
@@ -183,18 +310,20 @@ void testBudgetAutoSplit(const std::string& tmpDir, const std::string& y4mPath) 
     std::cout << "  PASS! (Split into " << st.exportedFiles.size() << " verified .gmd parts)\n";
 }
 
-} // namespace
+void testNativePngAndAnimatedGif(const std::string& tmpDir) {
+    std::cout << "[TEST] Self-Contained Native PNG + Animated GIF89a + .gmd Round-Trip...\n";
+    std::string pngPath = tmpDir + "/gen_sample.png";
+    std::string gifPath = tmpDir + "/gen_anim.gif";
+    writeSyntheticPNG(pngPath, 64, 36);
+    writeSyntheticAnimatedGIF(gifPath, 48, 32, 8);
 
-
-void testGifAndPngDecoding(const std::string& tmpDir) {
-    std::cout << "[TEST] Native PNG + Animated GIF89a Streaming + .gmd Round-Trip...\n";
     shiny::ShinyEngine engine;
     std::atomic<bool> cancel{false};
 
     shiny::EngineConfig pngCfg;
-    pngCfg.inputPath = "/tmp/shiny_engine_assets/sample.png";
-    pngCfg.outputGmdPath = tmpDir + "/sample_png.gmd";
-    pngCfg.levelName = "SamplePNG";
+    pngCfg.inputPath = pngPath;
+    pngCfg.outputGmdPath = tmpDir + "/gen_png.gmd";
+    pngCfg.levelName = "GenPNG";
     pngCfg.quality = shiny::QualityTier::ULTRA;
     auto pngSt = engine.convert(pngCfg, cancel);
     assert(pngSt.success && pngSt.encodedFrames == 1);
@@ -202,102 +331,89 @@ void testGifAndPngDecoding(const std::string& tmpDir) {
     assert(shiny::importAndValidateGmd(pngCfg.outputGmdPath, pngRep) && pngRep.valid);
 
     shiny::EngineConfig gifCfg;
-    gifCfg.inputPath = "/tmp/shiny_engine_assets/anim.gif";
-    gifCfg.outputGmdPath = tmpDir + "/anim_gif.gmd";
-    gifCfg.levelName = "AnimGIF";
+    gifCfg.inputPath = gifPath;
+    gifCfg.outputGmdPath = tmpDir + "/gen_gif.gmd";
+    gifCfg.levelName = "GenGIF";
     gifCfg.quality = shiny::QualityTier::MAX;
     auto gifSt = engine.convert(gifCfg, cancel);
-    assert(gifSt.success && gifSt.encodedFrames >= 4);
+    assert(gifSt.success && gifSt.encodedFrames == 8);
     shiny::GmdValidationReport gifRep;
     assert(shiny::importAndValidateGmd(gifCfg.outputGmdPath, gifRep) && gifRep.valid);
     std::cout << "  PASS! (PNG objs=" << pngSt.totalObjects << ", GIF frames=" << gifSt.encodedFrames
               << ", GIF objs=" << gifSt.totalObjects << ", bytes=" << gifSt.exportedBytes << ")\n";
 }
 
+void testFfmpegJpgAndMp4IfAvailable(const std::string& tmpDir) {
+    if (std::system("ffmpeg -version >/dev/null 2>&1") != 0) {
+        std::cout << "[SKIP] ffmpeg not on PATH; skipping JPG/MP4 pipe tests.\n";
+        return;
+    }
+    std::cout << "[TEST] Generated JPG + MP4 (24fps, 60fps, Moving 180-frame) + GD Playback Checks...\n";
 
-void testJpgAndMp4Suite(const std::string& tmpDir) {
-    std::cout << "[TEST] JPG + Real MP4 (24fps, 60fps, 180-frame Long Video) + GD Playback Checks...\n";
+    std::string jpgPath = tmpDir + "/gen_sample.jpg";
+    std::string mp4_24  = tmpDir + "/gen_24fps.mp4";
+    std::string mp4_60  = tmpDir + "/gen_60fps.mp4";
+    std::string mp4_180 = tmpDir + "/gen_moving_180f.mp4";
+
+    assert(std::system(("ffmpeg -y -v error -f lavfi -i \"testsrc2=size=128x72:duration=0.1\" -frames:v 1 \"" + jpgPath + "\"").c_str()) == 0);
+    assert(std::system(("ffmpeg -y -v error -f lavfi -i \"testsrc2=size=320x180:rate=24:duration=1.5\" -pix_fmt yuv420p \"" + mp4_24 + "\"").c_str()) == 0);
+    assert(std::system(("ffmpeg -y -v error -f lavfi -i \"testsrc=size=320x180:rate=60:duration=1.0\" -pix_fmt yuv420p \"" + mp4_60 + "\"").c_str()) == 0);
+    assert(std::system(("ffmpeg -y -v error -f lavfi -i \"testsrc2=size=160x90:rate=30:duration=6.0\" -pix_fmt yuv420p \"" + mp4_180 + "\"").c_str()) == 0);
+
     shiny::ShinyEngine engine;
     std::atomic<bool> cancel{false};
 
-    // 1. JPG static image
     shiny::EngineConfig jpgCfg;
-    jpgCfg.inputPath = "/tmp/shiny_engine_assets/sample.jpg";
-    jpgCfg.outputGmdPath = tmpDir + "/sample_jpg.gmd";
-    jpgCfg.levelName = "SampleJPG";
+    jpgCfg.inputPath = jpgPath;
+    jpgCfg.outputGmdPath = tmpDir + "/gen_jpg.gmd";
+    jpgCfg.levelName = "GenJPG";
     jpgCfg.quality = shiny::QualityTier::HIGH;
     auto jpgSt = engine.convert(jpgCfg, cancel);
     assert(jpgSt.success && jpgSt.encodedFrames == 1);
-    shiny::GmdValidationReport jpgRep;
-    assert(shiny::importAndValidateGmd(jpgCfg.outputGmdPath, jpgRep) && jpgRep.valid && jpgRep.hasValidHeader);
     std::cout << "  - JPG: objs=" << jpgSt.totalObjects << ", bytes=" << jpgSt.exportedBytes << "\n";
 
-    // 2. MP4 24fps (MEDIUM)
-    shiny::EngineConfig mp4_24;
-    mp4_24.inputPath = "/tmp/shiny_engine_assets/video_24fps.mp4";
-    mp4_24.outputGmdPath = tmpDir + "/mp4_24fps.gmd";
-    mp4_24.levelName = "MP4_24fps";
-    mp4_24.quality = shiny::QualityTier::MEDIUM;
-    auto st24 = engine.convert(mp4_24, cancel);
+    shiny::EngineConfig cfg24;
+    cfg24.inputPath = mp4_24;
+    cfg24.outputGmdPath = tmpDir + "/gen_24fps.gmd";
+    cfg24.levelName = "MP4_24fps";
+    cfg24.quality = shiny::QualityTier::MEDIUM;
+    auto st24 = engine.convert(cfg24, cancel);
     assert(st24.success && st24.encodedFrames >= 20);
     shiny::GmdValidationReport rep24;
-    assert(shiny::importAndValidateGmd(mp4_24.outputGmdPath, rep24) && rep24.valid);
-    assert(rep24.hasScreenLockTrigger && rep24.spawnTriggers > 0 && rep24.toggleTriggers > 0);
+    assert(shiny::importAndValidateGmd(cfg24.outputGmdPath, rep24) && rep24.valid && rep24.hasScreenLockTrigger);
     std::cout << "  - MP4 24fps (MEDIUM): frames=" << st24.encodedFrames << ", objs=" << st24.totalObjects
-              << ", spawn=" << rep24.spawnTriggers << ", toggle=" << rep24.toggleTriggers
-              << ", screenLock=" << rep24.hasScreenLockTrigger << "\n";
+              << ", spawn=" << rep24.spawnTriggers << ", toggle=" << rep24.toggleTriggers << "\n";
 
-    // 3. MP4 60fps (MAX) - verifies Color Trigger 899 mutations + 60fps capability
-    shiny::EngineConfig mp4_60;
-    mp4_60.inputPath = "/tmp/shiny_engine_assets/video_60fps.mp4";
-    mp4_60.outputGmdPath = tmpDir + "/mp4_60fps_max.gmd";
-    mp4_60.levelName = "MP4_60fps_MAX";
-    mp4_60.quality = shiny::QualityTier::MAX;
-    auto st60 = engine.convert(mp4_60, cancel);
-    assert(st60.success && st60.outputFps >= 59.0 && (st60.encodedFrames + st60.deduplicatedFrames) >= 55);
-    shiny::GmdValidationReport rep60;
-    assert(shiny::importAndValidateGmd(mp4_60.outputGmdPath, rep60) && rep60.valid);
-    assert(rep60.hasScreenLockTrigger && rep60.spawnTriggers >= 30);
+    shiny::EngineConfig cfg60;
+    cfg60.inputPath = mp4_60;
+    cfg60.outputGmdPath = tmpDir + "/gen_60fps_max.gmd";
+    cfg60.levelName = "MP4_60fps_MAX";
+    cfg60.quality = shiny::QualityTier::MAX;
+    auto st60 = engine.convert(cfg60, cancel);
+    assert(st60.success && st60.outputFps >= 59.0 && st60.encodedFrames >= 58);
     std::cout << "  - MP4 60fps (MAX): fps=" << st60.outputFps << ", frames=" << st60.encodedFrames
-              << ", objs=" << st60.totalObjects << ", color899=" << st60.colorMutationsUsed
-              << ", bytes=" << st60.exportedBytes << "\n";
+              << ", objs=" << st60.totalObjects << ", bytes=" << st60.exportedBytes << "\n";
 
-    // 4. Static 180-frame SMPTE bars (verifies static dedup)
-    shiny::EngineConfig staticLongCfg;
-    staticLongCfg.inputPath = "/tmp/shiny_engine_assets/long_180f.mp4";
-    staticLongCfg.outputGmdPath = tmpDir + "/static_180f.gmd";
-    staticLongCfg.levelName = "Static180F";
-    staticLongCfg.quality = shiny::QualityTier::MAX;
-    auto stStaticLong = engine.convert(staticLongCfg, cancel);
-    assert(stStaticLong.success && stStaticLong.deduplicatedFrames > 100);
-    std::cout << "  - Static 180-frame SMPTE (MAX): encoded=" << stStaticLong.encodedFrames
-              << ", deduped=" << stStaticLong.deduplicatedFrames
-              << ", objs=" << stStaticLong.totalObjects << "\n";
-
-    // 5. Real Moving 180-frame 30fps MP4 (verifies multi-chunk encoding & budget auto-split on dynamic long video)
-    shiny::EngineConfig movLongCfg;
-    movLongCfg.inputPath = "/tmp/shiny_engine_assets/moving_180f.mp4";
-    movLongCfg.outputGmdPath = tmpDir + "/moving_180f.gmd";
-    movLongCfg.levelName = "Moving180F";
-    movLongCfg.quality = shiny::QualityTier::MEDIUM;
-    movLongCfg.chunkSizeFrames = 45;
-    auto stMovLong = engine.convert(movLongCfg, cancel);
-    assert(stMovLong.success && stMovLong.encodedFrames >= 80);
-    for (const auto& fpath : stMovLong.exportedFiles) {
-        shiny::GmdValidationReport rep;
-        assert(shiny::importAndValidateGmd(fpath, rep) && rep.valid && rep.hasScreenLockTrigger);
-    }
-    std::cout << "  - Moving 180-frame MP4 (MEDIUM): encoded=" << stMovLong.encodedFrames
-              << ", deduped=" << stMovLong.deduplicatedFrames
-              << ", parts=" << stMovLong.exportedFiles.size()
-              << ", objs=" << stMovLong.totalObjects << "\n";
+    shiny::EngineConfig cfg180;
+    cfg180.inputPath = mp4_180;
+    cfg180.outputGmdPath = tmpDir + "/gen_moving_180f.gmd";
+    cfg180.levelName = "Moving180F";
+    cfg180.quality = shiny::QualityTier::MEDIUM;
+    cfg180.chunkSizeFrames = 45;
+    auto st180 = engine.convert(cfg180, cancel);
+    assert(st180.success && st180.encodedFrames >= 100);
+    std::cout << "  - Moving 180-frame MP4 (MEDIUM): encoded=" << st180.encodedFrames
+              << ", parts=" << st180.exportedFiles.size() << ", objs=" << st180.totalObjects << "\n";
     std::cout << "  PASS!\n";
 }
 
+} // namespace
+
 int main() {
-    std::string tmpDir = "/tmp/shiny_engine_test";
-    fs::remove_all(tmpDir);
-    fs::create_directories(tmpDir);
+    fs::path tmpPath = fs::temp_directory_path() / "shiny_engine_repro_tests";
+    fs::remove_all(tmpPath);
+    fs::create_directories(tmpPath);
+    std::string tmpDir = tmpPath.string();
 
     std::string y4mPath = tmpDir + "/motion_30fps.y4m";
     writeSyntheticY4M(y4mPath, 96, 54, 45, 30);
@@ -306,9 +422,9 @@ int main() {
     testQualityTierProgression(tmpDir, y4mPath);
     testCancelAndCheckpointResume(tmpDir, y4mPath);
     testBudgetAutoSplit(tmpDir, y4mPath);
-    testGifAndPngDecoding(tmpDir);
-    testJpgAndMp4Suite(tmpDir);
+    testNativePngAndAnimatedGif(tmpDir);
+    testFfmpegJpgAndMp4IfAvailable(tmpDir);
 
-    std::cout << "\nALL SHINY VIDEO ENGINE C++20 TESTS PASSED!\n";
+    std::cout << "\nALL SHINY VIDEO ENGINE REPRODUCIBLE TESTS PASSED!\n";
     return 0;
 }

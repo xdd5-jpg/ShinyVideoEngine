@@ -2,19 +2,19 @@
 
 #include <Geode/Geode.hpp>
 #include <Geode/ui/Popup.hpp>
+#include <Geode/utils/async.hpp>
 #include "core/engine.hpp"
 #include <atomic>
 #include <thread>
 #include <vector>
 
-class ShinyEnginePopup : public geode::Popup<> {
+class ShinyEnginePopup : public geode::Popup {
 protected:
-    bool setup() override;
+    bool init();
     void onClose(cocos2d::CCObject* sender) override;
 
     void onPickFile(cocos2d::CCObject*);
     void onSelectTier(cocos2d::CCObject* sender);
-    void onToggleSpawnClock(cocos2d::CCObject*);
     void onEstimate(cocos2d::CCObject*);
     void onConvert(cocos2d::CCObject*);
     void onCancel(cocos2d::CCObject*);
@@ -33,7 +33,6 @@ protected:
     std::atomic<bool> m_cancelFlag{false};
     std::atomic<bool> m_isRunning{false};
     std::thread m_worker;
-    geode::EventListener<geode::Task<geode::Result<std::filesystem::path>>> m_pickListener;
 
     cocos2d::CCLabelBMFont* m_fileLabel = nullptr;
     cocos2d::CCLabelBMFont* m_mediaMetaLabel = nullptr;
