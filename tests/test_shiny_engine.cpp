@@ -3,7 +3,7 @@
 #include "core/media_decoder.hpp"
 #include "core/color_quantizer.hpp"
 #include "core/frame_processor.hpp"
-#include <cassert>
+#include <cstdlib>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
@@ -13,6 +13,14 @@
 #include <zlib.h>
 
 namespace fs = std::filesystem;
+
+
+#define SHINY_CHECK(cond) do { \
+    if (!(cond)) { \
+        std::cerr << "CHECK FAILED (" << __FILE__ << ":" << __LINE__ << "): " #cond << "\n"; \
+        std::exit(1); \
+    } \
+} while (0)
 
 namespace {
 
@@ -56,7 +64,7 @@ void writeSyntheticPNG(const std::string& path, int w, int h) {
     std::vector<uint8_t> idat(compressBound(static_cast<uLong>(rawScan.size())) + 64);
     uLongf idatLen = static_cast<uLongf>(idat.size());
     int rc = compress2(idat.data(), &idatLen, rawScan.data(), static_cast<uLong>(rawScan.size()), Z_DEFAULT_COMPRESSION);
-    assert(rc == Z_OK);
+    SHINY_CHECK(rc == Z_OK);
     idat.resize(idatLen);
 
     std::vector<uint8_t> png = {137, 80, 78, 71, 13, 10, 26, 10};
@@ -206,11 +214,11 @@ void testStaticImageAnd2DMerge(const std::string& tmpDir) {
 
     std::atomic<bool> cancel{false};
     auto st = engine.convert(cfg, cancel);
-    assert(st.success && st.encodedFrames == 1);
-    assert(st.visualObjects < st.gridWidth * st.gridHeight);
+    SHINY_CHECK(st.success && st.encodedFrames == 1);
+    SHINY_CHECK(st.visualObjects < st.gridWidth * st.gridHeight);
 
     shiny::GmdValidationReport rep;
-    assert(shiny::importAndValidateGmd(cfg.outputGmdPath, rep) && rep.valid && rep.hasValidHeader);
+    SHINY_CHECK(shiny::importAndValidateGmd(cfg.outputGmdPath, rep) && rep.valid && rep.hasValidHeader);
     std::cout << "  PASS! (grid=" << st.gridWidth << "x" << st.gridHeight
               << ", merged visual objs=" << st.visualObjects << " < " << (st.gridWidth * st.gridHeight) << ")\n";
 }
@@ -230,21 +238,21 @@ void testQualityTierProgression(const std::string& tmpDir, const std::string& y4
 
         std::atomic<bool> cancel{false};
         auto st = engine.convert(cfg, cancel);
-        assert(st.success && !st.exportedFiles.empty());
+        SHINY_CHECK(st.success && !st.exportedFiles.empty());
 
         int sumObjs = 0, sumVis = 0, sumTrig = 0;
         for (const auto& fpath : st.exportedFiles) {
             shiny::GmdValidationReport rep;
             shiny::GDLevel parsed;
             bool ok = shiny::importAndValidateGmd(fpath, rep, &parsed);
-            assert(ok && rep.valid && rep.hasValidHeader);
-            assert(rep.maxGroupId >= 1 && rep.maxGroupId <= 9999);
+            SHINY_CHECK(ok && rep.valid && rep.hasValidHeader);
+            SHINY_CHECK(rep.maxGroupId >= 1 && rep.maxGroupId <= 9999);
             sumObjs += rep.totalObjects;
             sumVis += rep.visualObjects;
             sumTrig += rep.triggerObjects;
         }
-        assert(sumObjs == st.totalObjects);
-        assert(sumVis > 0 && sumTrig > 0);
+        SHINY_CHECK(sumObjs == st.totalObjects);
+        SHINY_CHECK(sumVis > 0 && sumTrig > 0);
 
         std::cout << "  - " << shiny::tierName(cfg.quality)
                   << ": grid=" << st.gridWidth << "x" << st.gridHeight
@@ -256,12 +264,12 @@ void testQualityTierProgression(const std::string& tmpDir, const std::string& y4
         results.push_back(st);
     }
 
-    assert(results[0].gridWidth < results[1].gridWidth);
-    assert(results[1].gridWidth < results[2].gridWidth);
-    assert(results[2].gridWidth < results[3].gridWidth);
-    assert(results[3].gridWidth < results[4].gridWidth);
-    assert(results[4].outputFps >= results[0].outputFps);
-    assert(results[4].colorChannelsUsed > results[0].colorChannelsUsed);
+    SHINY_CHECK(results[0].gridWidth < results[1].gridWidth);
+    SHINY_CHECK(results[1].gridWidth < results[2].gridWidth);
+    SHINY_CHECK(results[2].gridWidth < results[3].gridWidth);
+    SHINY_CHECK(results[3].gridWidth < results[4].gridWidth);
+    SHINY_CHECK(results[4].outputFps >= results[0].outputFps);
+    SHINY_CHECK(results[4].colorChannelsUsed > results[0].colorChannelsUsed);
     std::cout << "  PASS!\n";
 }
 
@@ -279,14 +287,14 @@ void testCancelAndCheckpointResume(const std::string& tmpDir, const std::string&
     auto stCancel = engine.convert(cfg, cancel, [&](const shiny::ProgressState& ps) {
         if (ps.framesProcessed >= 10) cancel.store(true);
     });
-    assert(stCancel.cancelled);
-    assert(fs::exists(cfg.checkpointDir + "/checkpoint.sve"));
+    SHINY_CHECK(stCancel.cancelled);
+    SHINY_CHECK(fs::exists(cfg.checkpointDir + "/checkpoint.sve"));
 
     cancel.store(false);
     cfg.resumeFromCheckpoint = true;
     auto stResume = engine.convert(cfg, cancel);
-    assert(stResume.success);
-    assert(!fs::exists(cfg.checkpointDir + "/checkpoint.sve"));
+    SHINY_CHECK(stResume.success);
+    SHINY_CHECK(!fs::exists(cfg.checkpointDir + "/checkpoint.sve"));
     std::cout << "  PASS! (Cancelled cleanly at chunk, then resumed & verified " << stResume.exportedBytes << " bytes)\n";
 }
 
@@ -302,10 +310,10 @@ void testBudgetAutoSplit(const std::string& tmpDir, const std::string& y4mPath) 
 
     std::atomic<bool> cancel{false};
     auto st = engine.convert(cfg, cancel);
-    assert(st.success && st.budgetAdjusted && st.exportedFiles.size() >= 2);
+    SHINY_CHECK(st.success && st.budgetAdjusted && st.exportedFiles.size() >= 2);
     for (const auto& f : st.exportedFiles) {
         shiny::GmdValidationReport rep;
-        assert(shiny::importAndValidateGmd(f, rep) && rep.valid);
+        SHINY_CHECK(shiny::importAndValidateGmd(f, rep) && rep.valid);
     }
     std::cout << "  PASS! (Split into " << st.exportedFiles.size() << " verified .gmd parts)\n";
 }
@@ -326,9 +334,9 @@ void testNativePngAndAnimatedGif(const std::string& tmpDir) {
     pngCfg.levelName = "GenPNG";
     pngCfg.quality = shiny::QualityTier::ULTRA;
     auto pngSt = engine.convert(pngCfg, cancel);
-    assert(pngSt.success && pngSt.encodedFrames == 1);
+    SHINY_CHECK(pngSt.success && pngSt.encodedFrames == 1);
     shiny::GmdValidationReport pngRep;
-    assert(shiny::importAndValidateGmd(pngCfg.outputGmdPath, pngRep) && pngRep.valid);
+    SHINY_CHECK(shiny::importAndValidateGmd(pngCfg.outputGmdPath, pngRep) && pngRep.valid);
 
     shiny::EngineConfig gifCfg;
     gifCfg.inputPath = gifPath;
@@ -336,9 +344,9 @@ void testNativePngAndAnimatedGif(const std::string& tmpDir) {
     gifCfg.levelName = "GenGIF";
     gifCfg.quality = shiny::QualityTier::MAX;
     auto gifSt = engine.convert(gifCfg, cancel);
-    assert(gifSt.success && gifSt.encodedFrames == 8);
+    SHINY_CHECK(gifSt.success && gifSt.encodedFrames == 8);
     shiny::GmdValidationReport gifRep;
-    assert(shiny::importAndValidateGmd(gifCfg.outputGmdPath, gifRep) && gifRep.valid);
+    SHINY_CHECK(shiny::importAndValidateGmd(gifCfg.outputGmdPath, gifRep) && gifRep.valid);
     std::cout << "  PASS! (PNG objs=" << pngSt.totalObjects << ", GIF frames=" << gifSt.encodedFrames
               << ", GIF objs=" << gifSt.totalObjects << ", bytes=" << gifSt.exportedBytes << ")\n";
 }
@@ -355,10 +363,10 @@ void testFfmpegJpgAndMp4IfAvailable(const std::string& tmpDir) {
     std::string mp4_60  = tmpDir + "/gen_60fps.mp4";
     std::string mp4_180 = tmpDir + "/gen_moving_180f.mp4";
 
-    assert(std::system(("ffmpeg -y -v error -f lavfi -i \"testsrc2=size=128x72:duration=0.1\" -frames:v 1 \"" + jpgPath + "\"").c_str()) == 0);
-    assert(std::system(("ffmpeg -y -v error -f lavfi -i \"testsrc2=size=320x180:rate=24:duration=1.5\" -pix_fmt yuv420p \"" + mp4_24 + "\"").c_str()) == 0);
-    assert(std::system(("ffmpeg -y -v error -f lavfi -i \"testsrc=size=320x180:rate=60:duration=1.0\" -pix_fmt yuv420p \"" + mp4_60 + "\"").c_str()) == 0);
-    assert(std::system(("ffmpeg -y -v error -f lavfi -i \"testsrc2=size=160x90:rate=30:duration=6.0\" -pix_fmt yuv420p \"" + mp4_180 + "\"").c_str()) == 0);
+    int ff_rc_1 = std::system(("ffmpeg -y -v error -f lavfi -i \"testsrc2=size=128x72:duration=0.1\" -frames:v 1 \"" + jpgPath + "\"").c_str()); SHINY_CHECK(ff_rc_1 == 0);
+    int ff_rc_2 = std::system(("ffmpeg -y -v error -f lavfi -i \"testsrc2=size=320x180:rate=24:duration=1.5\" -pix_fmt yuv420p \"" + mp4_24 + "\"").c_str()); SHINY_CHECK(ff_rc_2 == 0);
+    int ff_rc_3 = std::system(("ffmpeg -y -v error -f lavfi -i \"testsrc=size=320x180:rate=60:duration=1.0\" -pix_fmt yuv420p \"" + mp4_60 + "\"").c_str()); SHINY_CHECK(ff_rc_3 == 0);
+    int ff_rc_4 = std::system(("ffmpeg -y -v error -f lavfi -i \"testsrc2=size=160x90:rate=30:duration=6.0\" -pix_fmt yuv420p \"" + mp4_180 + "\"").c_str()); SHINY_CHECK(ff_rc_4 == 0);
 
     shiny::ShinyEngine engine;
     std::atomic<bool> cancel{false};
@@ -369,7 +377,7 @@ void testFfmpegJpgAndMp4IfAvailable(const std::string& tmpDir) {
     jpgCfg.levelName = "GenJPG";
     jpgCfg.quality = shiny::QualityTier::HIGH;
     auto jpgSt = engine.convert(jpgCfg, cancel);
-    assert(jpgSt.success && jpgSt.encodedFrames == 1);
+    SHINY_CHECK(jpgSt.success && jpgSt.encodedFrames == 1);
     std::cout << "  - JPG: objs=" << jpgSt.totalObjects << ", bytes=" << jpgSt.exportedBytes << "\n";
 
     shiny::EngineConfig cfg24;
@@ -378,9 +386,9 @@ void testFfmpegJpgAndMp4IfAvailable(const std::string& tmpDir) {
     cfg24.levelName = "MP4_24fps";
     cfg24.quality = shiny::QualityTier::MEDIUM;
     auto st24 = engine.convert(cfg24, cancel);
-    assert(st24.success && st24.encodedFrames >= 20);
+    SHINY_CHECK(st24.success && st24.encodedFrames >= 20);
     shiny::GmdValidationReport rep24;
-    assert(shiny::importAndValidateGmd(cfg24.outputGmdPath, rep24) && rep24.valid && rep24.hasScreenLockTrigger);
+    SHINY_CHECK(shiny::importAndValidateGmd(cfg24.outputGmdPath, rep24) && rep24.valid && rep24.hasScreenLockTrigger);
     std::cout << "  - MP4 24fps (MEDIUM): frames=" << st24.encodedFrames << ", objs=" << st24.totalObjects
               << ", spawn=" << rep24.spawnTriggers << ", toggle=" << rep24.toggleTriggers << "\n";
 
@@ -390,7 +398,7 @@ void testFfmpegJpgAndMp4IfAvailable(const std::string& tmpDir) {
     cfg60.levelName = "MP4_60fps_MAX";
     cfg60.quality = shiny::QualityTier::MAX;
     auto st60 = engine.convert(cfg60, cancel);
-    assert(st60.success && st60.outputFps >= 59.0 && st60.encodedFrames >= 58);
+    SHINY_CHECK(st60.success && st60.outputFps >= 59.0 && st60.encodedFrames == 60);
     std::cout << "  - MP4 60fps (MAX): fps=" << st60.outputFps << ", frames=" << st60.encodedFrames
               << ", objs=" << st60.totalObjects << ", bytes=" << st60.exportedBytes << "\n";
 
@@ -401,7 +409,7 @@ void testFfmpegJpgAndMp4IfAvailable(const std::string& tmpDir) {
     cfg180.quality = shiny::QualityTier::MEDIUM;
     cfg180.chunkSizeFrames = 45;
     auto st180 = engine.convert(cfg180, cancel);
-    assert(st180.success && st180.encodedFrames >= 100);
+    SHINY_CHECK(st180.success && st180.encodedFrames == 108);
     std::cout << "  - Moving 180-frame MP4 (MEDIUM): encoded=" << st180.encodedFrames
               << ", parts=" << st180.exportedFiles.size() << ", objs=" << st180.totalObjects << "\n";
     std::cout << "  PASS!\n";

@@ -17,56 +17,81 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install build & media test dependencies
         run: sudo apt-get update && sudo apt-get install -y zlib1g-dev ffmpeg
-      - name: Build & Run C++20/23 Core Test Suite
+      - name: Build & Run C++20/23 Core Test Suite (Debug & Release)
         run: |
-          g++ -std=c++20 -O2 -Wall -Wextra -Isrc \
+          g++ -std=c++20 -g -O0 -Wall -Wextra -Isrc \
             tests/test_shiny_engine.cpp \
             src/core/color_quantizer.cpp \
             src/core/frame_processor.cpp \
             src/core/media_decoder.cpp \
             src/core/gd_level.cpp \
             src/core/engine.cpp \
-            -lz -o test_shiny_engine
-          ./test_shiny_engine
+            -lz -o test_shiny_engine_debug
+          ./test_shiny_engine_debug
+
+          g++ -std=c++20 -O3 -DNDEBUG -Wall -Wextra -Isrc \
+            tests/test_shiny_engine.cpp \
+            src/core/color_quantizer.cpp \
+            src/core/frame_processor.cpp \
+            src/core/media_decoder.cpp \
+            src/core/gd_level.cpp \
+            src/core/engine.cpp \
+            -lz -o test_shiny_engine_release
+          ./test_shiny_engine_release
 
   build-android64:
     needs: test-core
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: geode-sdk/build-geode-mod@main
+      - id: build_android64
+        uses: geode-sdk/build-geode-mod@main
         with:
-          sdk: latest
+          sdk: given
           target: Android64
-          combine: true
-      - name: Rename Android64 .geode artifact
+      - name: Verify and stage Android64 .geode artifact
+        shell: bash
         run: |
+          OUT_DIR="${{ steps.build_android64.outputs.build-output }}"
+          mapfile -t GEODES < <(find "$OUT_DIR" -maxdepth 2 -type f -name "*.geode")
+          if [ "${#GEODES[@]}" -ne 1 ]; then
+            echo "Expected exactly 1 .geode in '$OUT_DIR', found ${#GEODES[@]}"
+            exit 1
+          fi
           mkdir -p dist
-          cp build*/*.geode dist/ShinyVideoEngine-Android64.geode
+          cp "${GEODES[0]}" dist/ShinyVideoEngine-Android64.geode
       - uses: actions/upload-artifact@v4
         with:
           name: ShinyVideoEngine-Android64
           path: dist/ShinyVideoEngine-Android64.geode
+          if-no-files-found: error
 
   build-win64:
     needs: test-core
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: geode-sdk/build-geode-mod@main
+      - id: build_win64
+        uses: geode-sdk/build-geode-mod@main
         with:
-          sdk: latest
+          sdk: given
           target: Win64
-          combine: true
-      - name: Rename Win64 .geode artifact
+      - name: Verify and stage Win64 .geode artifact
         shell: bash
         run: |
+          OUT_DIR="${{ steps.build_win64.outputs.build-output }}"
+          mapfile -t GEODES < <(find "$OUT_DIR" -maxdepth 2 -type f -name "*.geode")
+          if [ "${#GEODES[@]}" -ne 1 ]; then
+            echo "Expected exactly 1 .geode in '$OUT_DIR', found ${#GEODES[@]}"
+            exit 1
+          fi
           mkdir -p dist
-          cp build*/*.geode dist/ShinyVideoEngine-Win64.geode
+          cp "${GEODES[0]}" dist/ShinyVideoEngine-Win64.geode
       - uses: actions/upload-artifact@v4
         with:
           name: ShinyVideoEngine-Win64
           path: dist/ShinyVideoEngine-Win64.geode
+          if-no-files-found: error
 
   release:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
