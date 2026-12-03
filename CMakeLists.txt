@@ -22,7 +22,7 @@ if (SHINY_BUILD_CORE_TESTS_ONLY)
         ${SHINY_CORE_SOURCES}
     )
     target_include_directories(test_shiny_engine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_link_libraries(test_shiny_engine PRIVATE z)
+    
     return()
 endif()
 
@@ -37,11 +37,11 @@ target_include_directories(${PROJECT_NAME} PRIVATE
 )
 
 if (ANDROID)
-    target_link_libraries(${PROJECT_NAME} z mediandk log)
+    target_link_libraries(${PROJECT_NAME} mediandk log)
 elseif (WIN32)
-    target_link_libraries(${PROJECT_NAME} z mfplat mfreadwrite mfuuid windowscodecs ole32)
+    target_link_libraries(${PROJECT_NAME} mfplat mfreadwrite mfuuid windowscodecs ole32)
 else()
-    target_link_libraries(${PROJECT_NAME} z)
+    
 endif()
 
 if (NOT DEFINED ENV{GEODE_SDK})

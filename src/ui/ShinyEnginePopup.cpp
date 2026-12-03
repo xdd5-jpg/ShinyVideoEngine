@@ -211,12 +211,12 @@ void ShinyEnginePopup::onEstimate(CCObject*) {
 }
 
 std::string ShinyEnginePopup::resolveAndroidSafeExportPath(const std::string& levelName) const {
-    fs::path exportDir = Mod::get()->getSaveDir() / "exports";
+    fs::path exportDir = fs::path((Mod::get()->getSaveDir() / "exports").string());
 #ifdef GEODE_IS_ANDROID
     fs::path androidPublic("/storage/emulated/0/Documents/ShinyVideoEngine");
-    std::error_code ec;
-    fs::create_directories(androidPublic, ec);
-    if (!ec) exportDir = androidPublic;
+    std::error_code androidEc;
+    fs::create_directories(androidPublic, androidEc);
+    if (!androidEc) exportDir = androidPublic;
 #endif
     std::error_code ec;
     fs::create_directories(exportDir, ec);
@@ -284,7 +284,7 @@ void ShinyEnginePopup::onResume(CCObject*) {
 }
 
 void ShinyEnginePopup::appendHistory(const shiny::ConversionStats& stats, const std::string& inputPath) {
-    fs::path histFile = Mod::get()->getSaveDir() / "history.log";
+    fs::path histFile = fs::path((Mod::get()->getSaveDir() / "history.log").string());
     std::ofstream f(histFile, std::ios::app);
     if (f) {
         f << fs::path(inputPath).filename().string()
@@ -298,7 +298,7 @@ void ShinyEnginePopup::appendHistory(const shiny::ConversionStats& stats, const 
 }
 
 void ShinyEnginePopup::onShowHistory(CCObject*) {
-    fs::path histFile = Mod::get()->getSaveDir() / "history.log";
+    fs::path histFile = fs::path((Mod::get()->getSaveDir() / "history.log").string());
     std::ifstream f(histFile);
     std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     if (content.empty()) content = "No conversions recorded yet.";

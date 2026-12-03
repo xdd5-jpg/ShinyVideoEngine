@@ -5,7 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
-#include <zlib.h>
+#include "shiny_zlib.hpp"
 
 namespace fs = std::filesystem;
 
@@ -185,45 +185,17 @@ bool base64UrlDecode(const std::string& input, std::vector<uint8_t>& out) {
 }
 
 bool gzipCompress(const std::string& input, std::vector<uint8_t>& out) {
-    z_stream zs{};
-    if (deflateInit2(&zs, Z_BEST_COMPRESSION, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
-        return false;
-    }
-    zs.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(input.data()));
-    zs.avail_in = static_cast<uInt>(input.size());
-
-    out.resize(compressBound(static_cast<uLong>(input.size())) + 64);
-    zs.next_out = out.data();
-    zs.avail_out = static_cast<uInt>(out.size());
-
-    int ret = deflate(&zs, Z_FINISH);
-    deflateEnd(&zs);
-    if (ret != Z_STREAM_END) return false;
-    out.resize(zs.total_out);
-    return true;
+    return shiny::zlib_compat::gzipCompress(
+        reinterpret_cast<const uint8_t*>(input.data()), input.size(), out
+    );
 }
 
 bool gzipDecompress(const std::vector<uint8_t>& input, std::string& out) {
     if (input.empty()) return false;
-    z_stream zs{};
-    if (inflateInit2(&zs, 15 + 32) != Z_OK) return false;
-    zs.next_in = const_cast<Bytef*>(input.data());
-    zs.avail_in = static_cast<uInt>(input.size());
-
-    std::vector<char> chunk(65536);
-    out.clear();
-    int ret = Z_OK;
-    do {
-        zs.next_out = reinterpret_cast<Bytef*>(chunk.data());
-        zs.avail_out = static_cast<uInt>(chunk.size());
-        ret = inflate(&zs, 0);
-        if (out.size() < zs.total_out) {
-            out.append(chunk.data(), zs.total_out - out.size());
-        }
-    } while (ret == Z_OK);
-
-    inflateEnd(&zs);
-    return ret == Z_STREAM_END;
+    std::vector<uint8_t> raw;
+    if (!shiny::zlib_compat::gzipDecompress(input.data(), input.size(), raw)) return false;
+    out.assign(reinterpret_cast<const char*>(raw.data()), raw.size());
+    return true;
 }
 
 bool exportGmdVerified(

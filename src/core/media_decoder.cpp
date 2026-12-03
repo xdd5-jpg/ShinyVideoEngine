@@ -6,7 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
-#include <zlib.h>
+#include "shiny_zlib.hpp"
 
 
 #ifdef _WIN32
@@ -26,6 +26,7 @@
 #include <media/NdkMediaFormat.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #endif
 
 namespace fs = std::filesystem;
@@ -125,17 +126,9 @@ bool decodePNG(const std::vector<uint8_t>& raw, FrameRGBA& out, std::string& err
 
     size_t stride = static_cast<size_t>(width) * bpp;
     size_t expectedRaw = static_cast<size_t>(height) * (stride + 1);
-    std::vector<uint8_t> inflated(expectedRaw);
-
-    z_stream zs{};
-    if (inflateInit(&zs) != Z_OK) { err = "zlib inflateInit failed"; return false; }
-    zs.next_in = idat.data();
-    zs.avail_in = static_cast<uInt>(idat.size());
-    zs.next_out = inflated.data();
-    zs.avail_out = static_cast<uInt>(inflated.size());
-    int zret = inflate(&zs, Z_FINISH);
-    inflateEnd(&zs);
-    if (zret != Z_STREAM_END && zret != Z_OK) {
+    std::vector<uint8_t> inflated;
+    if (!shiny::zlib_compat::zlibDecompress(idat.data(), idat.size(), inflated) ||
+        inflated.size() < expectedRaw) {
         err = "PNG zlib inflate failed";
         return false;
     }

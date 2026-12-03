@@ -10,7 +10,7 @@
 #include <fstream>
 #include <iostream>
 #include <vector>
-#include <zlib.h>
+#include "core/shiny_zlib.hpp"
 
 namespace fs = std::filesystem;
 
@@ -36,9 +36,8 @@ void writePngChunk(std::vector<uint8_t>& out, const char* type4, const std::vect
     size_t typePos = out.size();
     out.insert(out.end(), type4, type4 + 4);
     out.insert(out.end(), data.begin(), data.end());
-    uLong crc = crc32(0L, Z_NULL, 0);
-    crc = crc32(crc, &out[typePos], static_cast<uInt>(4 + data.size()));
-    writeBE32(out, static_cast<uint32_t>(crc));
+    uint32_t crc = shiny::zlib_compat::crc32(&out[typePos], 4 + data.size());
+    writeBE32(out, crc);
 }
 
 // Self-contained programmatic PNG writer (valid RGBA PNG with zlib IDAT)
@@ -61,11 +60,9 @@ void writeSyntheticPNG(const std::string& path, int w, int h) {
         }
     }
 
-    std::vector<uint8_t> idat(compressBound(static_cast<uLong>(rawScan.size())) + 64);
-    uLongf idatLen = static_cast<uLongf>(idat.size());
-    int rc = compress2(idat.data(), &idatLen, rawScan.data(), static_cast<uLong>(rawScan.size()), Z_DEFAULT_COMPRESSION);
-    SHINY_CHECK(rc == Z_OK);
-    idat.resize(idatLen);
+    std::vector<uint8_t> idat;
+    bool zok = shiny::zlib_compat::zlibCompress(rawScan.data(), rawScan.size(), idat);
+    SHINY_CHECK(zok);
 
     std::vector<uint8_t> png = {137, 80, 78, 71, 13, 10, 26, 10};
     std::vector<uint8_t> ihdr;
