@@ -97,15 +97,8 @@ jobs:
           path: log-*.txt
 
   android64:
-    name: Compilar .geode (Android64, SDK ${{ matrix.sdk }})
+    name: Compilar .geode (Android64)
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        # given = el SDK y los binarios que pide "geode" en mod.json (hoy 5.8.0). 5.11.2 es la ultima 5.x ("principalmente
-        # para 2.2081"). Con latest se compilaria contra Geode 6, que es para GD 2.209x y no sirve para un telefono con 2.2081.
-        # Las dos compilan el mismo codigo; el mod.json que se empaqueta es el mismo en ambas
-        sdk: [given, '5.11.2']
     steps:
       - uses: actions/checkout@v4
 
@@ -113,7 +106,10 @@ jobs:
         id: build
         uses: geode-sdk/build-geode-mod@main
         with:
-          sdk: ${{ matrix.sdk }}
+          # given = el SDK y los binarios que pide "geode" en mod.json (hoy 5.8.0, el loader de GD 2.2081). El SDK instalado
+          # tiene que coincidir con ese numero (si no, CMake se niega: lo probamos con 5.11.2). Con latest se compilaria contra
+          # Geode 6, que es para GD 2.209x y no sirve para un telefono con 2.2081
+          sdk: given
           target: Android64
 
       - name: Comprobar que sale un .geode Android64 de verdad
@@ -143,9 +139,17 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: shinycons-Android64-sdk-${{ matrix.sdk }}
+          name: shinycons-Android64
           path: dist/
           if-no-files-found: error
+
+      - name: Dejar el .geode en el registro (base64)
+        # copia de respaldo: permite recuperar el archivo desde el registro del trabajo sin bajar el artefacto
+        run: |
+          echo "-----BEGIN GEODE-----"
+          base64 -w 0 dist/shinycons-generator-levels-android64.geode
+          echo
+          echo "-----END GEODE-----"
 
   windows:
     name: Compilar .geode (Win64, opcional)
