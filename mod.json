@@ -1,0 +1,30 @@
+{
+	"geode": "5.8.0",
+	"gd": {
+		"android": "2.2081",
+		"win": "2.2081"
+	},
+	"version": "v0.2.1",
+	"id": "xdkldy.shinycons-generator-levels",
+	"name": "ShinyCons Generator-levels",
+	"developer": "xdkldy",
+	"description": "Convierte un GIF o un video en un nivel hecho con objetos, colores y triggers nativos. Quien juegue el nivel no necesita el mod.",
+	"tags": ["editor", "utility"],
+	"settings": {
+		"boton-editor": {
+			"type": "string",
+			"name": "Boton dentro del editor",
+			"description": "Esquina donde aparece el boton ShinyCons en el editor. Tambien esta siempre en el menu de pausa del editor.",
+			"default": "izquierda",
+			"one-of": ["izquierda", "arriba-derecha", "arriba-izquierda", "abajo-derecha", "abajo-izquierda", "oculto"]
+		},
+		"limite-objetos": {
+			"type": "int",
+			"name": "Limite de objetos",
+			"description": "Tope de objetos y triggers que puede tener el nivel generado. El motor reduce fps, resolucion o detalle para no pasarse, y avisa si no alcanza.",
+			"default": 80000,
+			"min": 5000,
+			"max": 2000000
+		}
+	}
+}

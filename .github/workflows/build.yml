@@ -1,0 +1,165 @@
+name: Compilar y probar
+
+# Tres trabajos independientes, cada uno con su propio resultado en la pestana Actions:
+#   pruebas   - pruebas automaticas nativas en Linux (no necesitan Geode)
+#   android64 - compila el .geode para Android64
+#   windows   - compila el .geode para Win64 (solo si se pide a mano al lanzar el workflow)
+# Que las pruebas pasen no dice que el mod compile, y que compile no dice que funcione dentro del juego.
+
+on:
+  workflow_dispatch:
+    inputs:
+      windows:
+        description: 'Compilar tambien el .geode de Win64 (el telefono no lo necesita)'
+        type: boolean
+        default: false
+  push:
+    branches: ['**']
+  pull_request:
+
+jobs:
+  pruebas:
+    name: Pruebas automaticas (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Obtener GIF reales
+        # demo.gif (300 cuadros) e incrementalConstraints.gif (777 cuadros), dos GIF animados reales del paquete
+        # cytoscape-fcose 2.2.0 (licencia MIT). Si no se consiguen, el trabajo falla en vez de omitir la prueba
+        run: |
+          mkdir -p tests/medios "$RUNNER_TEMP/npm"
+          cd "$RUNNER_TEMP/npm"
+          npm pack cytoscape-fcose@2.2.0
+          tar xzf cytoscape-fcose-2.2.0.tgz
+          cp package/demo/demo.gif package/demo/incrementalConstraints.gif "$GITHUB_WORKSPACE/tests/medios/"
+          ls -l "$GITHUB_WORKSPACE/tests/medios"
+
+      - name: Compilar las pruebas
+        run: |
+          g++ --version | head -1
+          g++ -std=c++17 -O2 -Wall -Wextra -pthread -I src -o selftest tests/selftest.cpp
+          g++ -std=c++20 -O2 -Wall -Wextra -pthread -I src -o prueba_main tests/prueba_main.cpp
+          g++ -std=c++20 -O2 -Wall -Wextra -pthread -I src -I tests/fake_ndk -o prueba_mp4 tests/prueba_mp4.cpp
+          g++ -std=c++17 -O2 -Wall -Wextra -pthread -I src -o bench tests/bench.cpp
+
+      - name: Motor, decodificador de GIF (multicuadro, cortados, danados, 47 MB, reales) y checkpoints
+        run: |
+          set -o pipefail
+          cd tests
+          SC_MEDIOS="$GITHUB_WORKSPACE/tests/medios" ../selftest | tee ../log-selftest.txt
+
+      - name: Comprobar que los GIF reales no se omitieron
+        run: |
+          if grep -q OMITIDA log-selftest.txt; then echo "la prueba de GIF reales se omitio"; exit 1; fi
+          grep -c "GIF reales" log-selftest.txt
+
+      - name: Logica de main.cpp sin Geode (archivos, errores, insercion por tandas)
+        run: |
+          set -o pipefail
+          ./prueba_main | tee log-prueba-main.txt
+
+      - name: Lector MP4 con el NDK imitado
+        run: |
+          set -o pipefail
+          ./prueba_mp4 | tee log-prueba-mp4.txt
+
+      - name: Benchmark con GIF reales (Ultra, MAX y modelos tipo Paimbnails)
+        # informa numeros, no compara contra un minimo: solo falla si el programa se cae o no puede leer el GIF
+        run: |
+          set -o pipefail
+          for f in demo incrementalConstraints; do
+            ./bench --archivo tests/medios/$f.gif 80000 uxpd | tee -a log-bench-real.txt
+          done
+
+      - name: Revision de tipos de la parte Geode con cabeceras imitadas
+        # no sustituye a compilar con el SDK real (trabajo android64); solo atrapa errores de sintaxis y de tipos propios
+        run: g++ -std=c++23 -fsyntax-only -Wall -Wextra -pthread -I tests/geode_falso -I src src/main.cpp
+
+      - name: Resumen
+        if: always()
+        run: |
+          {
+            echo "### Pruebas automaticas"
+            for f in log-selftest.txt log-prueba-main.txt log-prueba-mp4.txt; do
+              [ -f "$f" ] && echo "- $f: $(grep -E 'resumen|todo ok|HAY FALLAS' "$f" | tail -1)"
+            done
+            [ -f log-bench-real.txt ] && echo "- log-bench-real.txt: $(grep -c ' MAX ' log-bench-real.txt) filas MAX (solo informativo)"
+            echo ""
+            echo "Esto no prueba nada dentro de Geometry Dash."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: registros-de-pruebas
+          path: log-*.txt
+
+  android64:
+    name: Compilar .geode (Android64, SDK ${{ matrix.sdk }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # given = el SDK y los binarios que pide "geode" en mod.json (hoy 5.8.0). 5.11.2 es la ultima 5.x ("principalmente
+        # para 2.2081"). Con latest se compilaria contra Geode 6, que es para GD 2.209x y no sirve para un telefono con 2.2081.
+        # Las dos compilan el mismo codigo; el mod.json que se empaqueta es el mismo en ambas
+        sdk: [given, '5.11.2']
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compilar
+        id: build
+        uses: geode-sdk/build-geode-mod@main
+        with:
+          sdk: ${{ matrix.sdk }}
+          target: Android64
+
+      - name: Comprobar que sale un .geode Android64 de verdad
+        shell: bash
+        run: |
+          set -eu
+          OUT="${{ steps.build.outputs.build-output }}"
+          mapfile -t G < <(find "$OUT" -maxdepth 2 -type f -name '*.geode')
+          if [ "${#G[@]}" -ne 1 ]; then echo "se esperaba un .geode en '$OUT' y hay ${#G[@]}"; exit 1; fi
+          F="${G[0]}"
+          ls -l "$F"
+          [ "$(stat -c %s "$F")" -gt 100000 ] || { echo "el .geode pesa demasiado poco"; exit 1; }
+          unzip -tq "$F"
+          echo "--- contenido"; unzip -l "$F"
+          rm -rf chequeo && mkdir chequeo && unzip -q "$F" -d chequeo
+          ID=$(jq -r .id chequeo/mod.json)
+          echo "id=$ID version=$(jq -r .version chequeo/mod.json) geode=$(jq -r .geode chequeo/mod.json) gd.android=$(jq -r .gd.android chequeo/mod.json)"
+          [ "$ID" = "xdkldy.shinycons-generator-levels" ] || { echo "el id cambio"; exit 1; }
+          SO=$(find chequeo -name '*.so' | head -n 1)
+          [ -n "$SO" ] || { echo "el paquete no trae libreria .so"; exit 1; }
+          echo "--- $SO"; file "$SO"
+          file "$SO" | grep -q 'ELF 64-bit.*ARM aarch64' || { echo "la libreria no es ARM64"; exit 1; }
+          echo "--- librerias que pide"; readelf -d "$SO" | grep NEEDED || true
+          mkdir -p dist
+          cp "$F" dist/shinycons-generator-levels-android64.geode
+          sha256sum dist/shinycons-generator-levels-android64.geode | tee dist/sha256.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shinycons-Android64-sdk-${{ matrix.sdk }}
+          path: dist/
+          if-no-files-found: error
+
+  windows:
+    name: Compilar .geode (Win64, opcional)
+    if: github.event_name == 'workflow_dispatch' && inputs.windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compilar
+        id: build
+        uses: geode-sdk/build-geode-mod@main
+        with:
+          sdk: given
+          target: Win64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shinycons-Win64
+          path: ${{ steps.build.outputs.build-output }}
