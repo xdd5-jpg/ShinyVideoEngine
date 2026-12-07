@@ -120,15 +120,15 @@ struct Extractor {
         }
         struct stat st {};
         const off64_t largo = fstat(fd, &st) == 0 ? off64_t(st.st_size) : 0;
-        media_status_t r = -1;
+        media_status_t r = AMEDIA_ERROR_UNKNOWN;
         if (largo > 0) {
             ex = AMediaExtractor_new();
-            r = ex ? AMediaExtractor_setDataSourceFd(ex, fd, 0, largo) : -1;
+            r = ex ? AMediaExtractor_setDataSourceFd(ex, fd, 0, largo) : AMEDIA_ERROR_UNKNOWN;
             if (r != AMEDIA_OK && ex) { AMediaExtractor_delete(ex); ex = nullptr; }
         }
         if (r != AMEDIA_OK) {
             ex = AMediaExtractor_new();
-            r = ex ? AMediaExtractor_setDataSource(ex, ruta.c_str()) : -1;
+            r = ex ? AMediaExtractor_setDataSource(ex, ruta.c_str()) : AMEDIA_ERROR_UNKNOWN;
         }
         if (r != AMEDIA_OK) {
             err = "el sistema no reconoce ese archivo como video (codigo " + std::to_string(int(r)) + "): " + ruta;

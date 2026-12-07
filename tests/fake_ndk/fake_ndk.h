@@ -8,8 +8,8 @@
 #include <vector>
 #include <sys/types.h>
 
-typedef int media_status_t;
-enum { AMEDIA_OK = 0 };
+// enumeracion como en el NDK real: no se deja asignar un int suelto
+enum media_status_t : int { AMEDIA_OK = 0, AMEDIA_ERROR_UNKNOWN = -10000 };
 enum { AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM = 4 };
 enum { AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED = -2, AMEDIACODEC_INFO_TRY_AGAIN_LATER = -1 };
 struct AMediaCodecBufferInfo { int32_t offset; int32_t size; int64_t presentationTimeUs; uint32_t flags; };
@@ -23,9 +23,9 @@ struct AMediaExtractor { int sig = 0; };
 struct AMediaCodec { std::deque<int> pend; bool eos = false, formatoEnviado = false, eosEnviado = false; std::vector<uint8_t> in, out; };
 
 inline AMediaExtractor* AMediaExtractor_new() { return new AMediaExtractor(); }
-inline media_status_t AMediaExtractor_delete(AMediaExtractor* e) { delete e; return 0; }
-inline media_status_t AMediaExtractor_setDataSource(AMediaExtractor*, const char*) { fakeCfg().usosRuta++; return fakeCfg().rechazaRuta ? -10000 : 0; }
-inline media_status_t AMediaExtractor_setDataSourceFd(AMediaExtractor*, int fd, off64_t, off64_t largo) { fakeCfg().usosFd++; return (fakeCfg().rechazaFd || fd < 0 || largo <= 0) ? -10000 : 0; }
+inline media_status_t AMediaExtractor_delete(AMediaExtractor* e) { delete e; return AMEDIA_OK; }
+inline media_status_t AMediaExtractor_setDataSource(AMediaExtractor*, const char*) { fakeCfg().usosRuta++; return fakeCfg().rechazaRuta ? AMEDIA_ERROR_UNKNOWN : AMEDIA_OK; }
+inline media_status_t AMediaExtractor_setDataSourceFd(AMediaExtractor*, int fd, off64_t, off64_t largo) { fakeCfg().usosFd++; return (fakeCfg().rechazaFd || fd < 0 || largo <= 0) ? AMEDIA_ERROR_UNKNOWN : AMEDIA_OK; }
 inline size_t AMediaExtractor_getTrackCount(AMediaExtractor*) { return 2; }
 inline AMediaFormat* AMediaExtractor_getTrackFormat(AMediaExtractor*, size_t i) {
     auto* f = new AMediaFormat();
@@ -34,7 +34,7 @@ inline AMediaFormat* AMediaExtractor_getTrackFormat(AMediaExtractor*, size_t i) 
     f->n["durationUs"] = (fakeCfg().declarados > 0 ? fakeCfg().declarados : fakeCfg().frames) * fakeCfg().dt;
     return f;
 }
-inline media_status_t AMediaExtractor_selectTrack(AMediaExtractor*, size_t) { return 0; }
+inline media_status_t AMediaExtractor_selectTrack(AMediaExtractor*, size_t) { return AMEDIA_OK; }
 inline ssize_t AMediaExtractor_readSampleData(AMediaExtractor* e, uint8_t* b, size_t cap) {
     if (e->sig >= fakeCfg().frames || cap < 4) return -1;
     std::memcpy(b, &e->sig, 4); return 4;
@@ -45,18 +45,18 @@ inline bool AMediaExtractor_advance(AMediaExtractor* e) { e->sig++; return true;
 inline bool AMediaFormat_getString(AMediaFormat* f, const char* k, const char** o) { auto it = f->s.find(k); if (it == f->s.end()) return false; *o = it->second.c_str(); return true; }
 inline bool AMediaFormat_getInt32(AMediaFormat* f, const char* k, int32_t* o) { auto it = f->n.find(k); if (it == f->n.end()) return false; *o = int32_t(it->second); return true; }
 inline bool AMediaFormat_getInt64(AMediaFormat* f, const char* k, int64_t* o) { auto it = f->n.find(k); if (it == f->n.end()) return false; *o = it->second; return true; }
-inline media_status_t AMediaFormat_delete(AMediaFormat* f) { delete f; return 0; }
+inline media_status_t AMediaFormat_delete(AMediaFormat* f) { delete f; return AMEDIA_OK; }
 
 inline AMediaCodec* AMediaCodec_createDecoderByType(const char*) { auto* c = new AMediaCodec(); c->in.resize(1 << 16); return c; }
-inline media_status_t AMediaCodec_configure(AMediaCodec*, const AMediaFormat*, ANativeWindow*, AMediaCrypto*, uint32_t) { return 0; }
-inline media_status_t AMediaCodec_start(AMediaCodec*) { return 0; }
-inline media_status_t AMediaCodec_stop(AMediaCodec*) { return 0; }
-inline media_status_t AMediaCodec_delete(AMediaCodec* c) { delete c; return 0; }
+inline media_status_t AMediaCodec_configure(AMediaCodec*, const AMediaFormat*, ANativeWindow*, AMediaCrypto*, uint32_t) { return AMEDIA_OK; }
+inline media_status_t AMediaCodec_start(AMediaCodec*) { return AMEDIA_OK; }
+inline media_status_t AMediaCodec_stop(AMediaCodec*) { return AMEDIA_OK; }
+inline media_status_t AMediaCodec_delete(AMediaCodec* c) { delete c; return AMEDIA_OK; }
 inline ssize_t AMediaCodec_dequeueInputBuffer(AMediaCodec*, int64_t) { return 0; }
 inline uint8_t* AMediaCodec_getInputBuffer(AMediaCodec* c, size_t, size_t* n) { *n = c->in.size(); return c->in.data(); }
 inline media_status_t AMediaCodec_queueInputBuffer(AMediaCodec* c, size_t, off_t, size_t sz, uint64_t, uint32_t fl) {
-    if (fl & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) { c->eos = true; return 0; }
-    int idx; std::memcpy(&idx, c->in.data(), 4); (void)sz; c->pend.push_back(idx); return 0;
+    if (fl & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) { c->eos = true; return AMEDIA_OK; }
+    int idx; std::memcpy(&idx, c->in.data(), 4); (void)sz; c->pend.push_back(idx); return AMEDIA_OK;
 }
 inline int fakeY(int x, int y, int f) { return 20 + ((x * 3 + y * 2 + f * 17) % 200); }
 inline int fakeU(int f) { return 90 + f * 7; }
@@ -92,4 +92,4 @@ inline AMediaFormat* AMediaCodec_getOutputFormat(AMediaCodec*) {
     if (g.entrega709) f->n["color-standard"] = 1;
     return f;
 }
-inline media_status_t AMediaCodec_releaseOutputBuffer(AMediaCodec*, size_t, bool) { return 0; }
+inline media_status_t AMediaCodec_releaseOutputBuffer(AMediaCodec*, size_t, bool) { return AMEDIA_OK; }
