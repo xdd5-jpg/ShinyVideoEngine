@@ -9,7 +9,9 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <type_traits>
 #include <vector>
+#include <unordered_set>
 
 namespace cocos2d {
 struct CCPoint { float x = 0, y = 0; CCPoint() = default; CCPoint(float a, float b) : x(a), y(b) {} };
@@ -94,7 +96,7 @@ public:
 };
 class FLAlertLayer : public cocos2d::CCNode {
 public:
-    static FLAlertLayer* create(const char*, const char*, const char*) { return new FLAlertLayer(); }
+    static FLAlertLayer* create(const char*, const std::string&, const char*) { return new FLAlertLayer(); }
     void show() {}
 };
 class EditorUI : public cocos2d::CCNode {
@@ -109,6 +111,20 @@ public:
 };
 #define $modify(Name, Base) Name : public Base
 
+namespace asp::fs {
+// imita solo lo que usa el mod: string(), operator/ y nada de conversion a std::filesystem::path
+class Path {
+    std::string p_;
+public:
+    Path() = default;
+    Path(const char* s) : p_(s) {}
+    Path(const std::string& s) : p_(s) {}
+    std::string string() const { return p_; }
+    const char* c_str() const { return p_.c_str(); }
+    bool empty() const { return p_.empty(); }
+    Path operator/(const char* o) const { return Path(p_ + "/" + o); }
+};
+}  // namespace asp::fs
 namespace geode {
 template <class T> class Ref {
     T* p_ = nullptr;
@@ -132,6 +148,13 @@ public:
     typename std::vector<T>::iterator begin() { return v_.begin(); }
     typename std::vector<T>::iterator end() { return v_.end(); }
 };
+class ZStringView {
+    const char* s_;
+public:
+    ZStringView(const char* s = nullptr) : s_(s ? s : "") {}
+    ZStringView(const std::string& s) : s_(s.c_str()) {}
+    const char* c_str() const { return s_; }
+};
 template <class T> struct Result {
     T v;
     bool isOk() const { return true; }
@@ -143,33 +166,39 @@ public:
     template <class T> T getSavedValue(const std::string&, T def = T()) { return def; }
     template <class T> void setSavedValue(const std::string&, T) {}
     template <class T> T getSettingValue(const std::string&) { return T(); }
-    std::filesystem::path getSaveDir() { return "."; }
+    asp::fs::Path getSaveDir() { return asp::fs::Path("."); }
 };
 enum class NotificationIcon { Success };
 struct Notification {
-    static Notification* create(const std::string&, NotificationIcon, float = 1.f) { static Notification n; return &n; }
+    static Notification* create(ZStringView, NotificationIcon, float = 1.8f) { static Notification n; return &n; }
     void show() {}
 };
 inline std::string operator""_spr(const char* s, size_t n) { return std::string(s, n); }
-inline FLAlertLayer* createQuickPopup(const char*, const std::string&, const char*, const char*, std::function<void(FLAlertLayer*, bool)>, bool = true) { return nullptr; }
+inline FLAlertLayer* createQuickPopup(ZStringView, std::string, ZStringView, ZStringView = nullptr, std::function<void(FLAlertLayer*, bool)> = nullptr, bool = true, bool = false) { return nullptr; }
 
 class Popup : public FLAlertLayer {
 protected:
     cocos2d::CCNode* m_mainLayer = nullptr;
     cocos2d::CCMenu* m_buttonMenu = nullptr;
-    bool init(float, float) { m_mainLayer = new cocos2d::CCNode(); m_buttonMenu = new cocos2d::CCMenu(); return true; }
-    void setTitle(const char*) {}
+    bool init(float, float, ZStringView = "GJ_square01.png") { m_mainLayer = new cocos2d::CCNode(); m_buttonMenu = new cocos2d::CCMenu(); return true; }
+    void setTitle(std::string) {}
 };
 
 namespace file {
-enum class PickMode { OpenFile };
-struct Filter { std::string description; std::set<std::string> files; };
-struct FilePickOptions { std::vector<Filter> filters; };
-struct Futuro {};
+enum class PickMode { OpenFile, SaveFile, OpenFolder };
+struct FilePickOptions {
+    struct Filter { std::string description; std::unordered_set<std::string> files; };
+    std::optional<asp::fs::Path> defaultPath;
+    std::vector<Filter> filters;
+};
+using PickResult = Result<std::optional<asp::fs::Path>>;
+struct Futuro { using Salida = PickResult; };
 inline Futuro pick(PickMode, FilePickOptions) { return {}; }
 }  // namespace file
 namespace async {
-template <class F> void spawn(file::Futuro, F&&) {}
+// como en Geode 6, la devolucion de llamada debe aceptar exactamente lo que entrega el futuro
+template <class F> requires std::is_invocable_v<F, file::PickResult>
+void spawn(file::Futuro, F&&) {}
 }  // namespace async
 namespace prelude {}
 }  // namespace geode

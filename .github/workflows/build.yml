@@ -106,9 +106,8 @@ jobs:
         id: build
         uses: geode-sdk/build-geode-mod@main
         with:
-          # given = el SDK y los binarios que pide "geode" en mod.json (hoy 5.8.0, el loader de GD 2.2081). El SDK instalado
-          # tiene que coincidir con ese numero (si no, CMake se niega: lo probamos con 5.11.2). Con latest se compilaria contra
-          # Geode 6, que es para GD 2.209x y no sirve para un telefono con 2.2081
+          # given = el SDK y los binarios que pide "geode" en mod.json (hoy 6.0.0, el loader de GD 2.209x). El SDK instalado
+          # tiene que coincidir con ese numero (si no, CMake se niega). Con latest se subiria a 6.1.0 sin avisar
           sdk: given
           target: Android64
 
@@ -128,6 +127,8 @@ jobs:
           ID=$(jq -r .id chequeo/mod.json)
           echo "id=$ID version=$(jq -r .version chequeo/mod.json) geode=$(jq -r .geode chequeo/mod.json) gd.android=$(jq -r .gd.android chequeo/mod.json)"
           [ "$ID" = "xdkldy.shinycons-generator-levels" ] || { echo "el id cambio"; exit 1; }
+          [ "$(jq -r .geode chequeo/mod.json)" = "6.0.0" ] || { echo "el .geode no declara Geode 6.0.0"; exit 1; }
+          [ "$(jq -r .gd.android chequeo/mod.json)" = "2.2091" ] || { echo "el .geode no declara GD 2.2091 para Android"; exit 1; }
           SO=$(find chequeo -name '*.so' | head -n 1)
           [ -n "$SO" ] || { echo "el paquete no trae libreria .so"; exit 1; }
           echo "--- $SO"; file "$SO"

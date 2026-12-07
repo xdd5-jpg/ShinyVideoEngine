@@ -493,6 +493,11 @@ ButtonSprite* boton(const char* texto, float escala = 0.55f) {
     return s;
 }
 
+// desde Geode 6 las rutas del SDK son asp::fs::Path; el resto del mod usa std::filesystem
+std::filesystem::path carpetaDatos() {
+    return std::filesystem::path(Mod::get()->getSaveDir().string());
+}
+
 }  // namespace
 
 // compara el video original con lo que muestra el nivel generado, en el instante elegido
@@ -659,7 +664,7 @@ protected:
             archivo_->limitLabelWidth(190.f, 0.7f, 0.2f);
         }
         std::error_code ec;
-        if (std::filesystem::exists(Mod::get()->getSaveDir() / "checkpoint.sck", ec))
+        if (std::filesystem::exists(carpetaDatos() / "checkpoint.sck", ec))
             texto_->setString("Hay progreso guardado de un trabajo anterior. Si eliges el mismo archivo con los mismos ajustes, Generar lo retoma.");
         this->schedule(schedule_selector(ShinyPopup::sondear), 0.1f);
         return true;
@@ -755,14 +760,14 @@ protected:
         opciones.filters.push_back({"Video o GIF", {"*.gif", "*.mp4", "*.m4v", "*.mov", "*.webm", "*.mkv"}});
         async::spawn(
             file::pick(file::PickMode::OpenFile, opciones),
-            [ref = WeakRef<ShinyPopup>(this)](Result<std::optional<std::filesystem::path>> r) {
+            [ref = WeakRef<ShinyPopup>(this)](file::PickResult r) {
                 auto self = ref.lock();
                 if (!self) return;
                 if (!r.isOk()) { FLAlertLayer::create("Archivo", "No se pudo abrir el selector de archivos", "OK")->show(); return; }
                 auto v = r.unwrap();
                 if (!v) return;
-                self->ruta_ = *v;
-                self->archivo_->setString(v->filename().string().c_str());
+                self->ruta_ = std::filesystem::path(v->string());
+                self->archivo_->setString(self->ruta_.filename().string().c_str());
                 self->archivo_->limitLabelWidth(190.f, 0.7f, 0.2f);
             });
     }
@@ -781,7 +786,7 @@ protected:
         t->aj.ladoLargo = kLado[ladoI_];
         t->aj.presupuesto = kLim[limI_];
         t->maxSeg = kDur[durI_];
-        const auto dir = Mod::get()->getSaveDir();
+        const auto dir = carpetaDatos();
         t->checkpoint = (dir / "checkpoint.sck").string();
         t->colaEnDisco = (dir / "cola.tmp").string();
         trab_ = t;
@@ -852,7 +857,7 @@ protected:
 
     void alReporte(CCObject*) {
         if (!trab_) return;
-        const auto ruta = Mod::get()->getSaveDir() / "reporte.json";
+        const auto ruta = carpetaDatos() / "reporte.json";
         std::ofstream out(ruta, std::ios::binary);
         out << sc::aJson(trab_->res);
         out.close();
