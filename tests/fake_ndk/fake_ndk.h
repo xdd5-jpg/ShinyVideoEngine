@@ -15,7 +15,7 @@ enum { AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED = -2, AMEDIACODEC_INFO_TRY_AGAIN_L
 struct AMediaCodecBufferInfo { int32_t offset; int32_t size; int64_t presentationTimeUs; uint32_t flags; };
 struct ANativeWindow; struct AMediaCrypto;
 
-struct FakeCfg { int frames = 10, codedW = 128, codedH = 64, cropW = 100, cropH = 60, colorFormat = 21; int64_t pts0 = 1000000, dt = 40000; bool entrega709 = false; int declarados = 0; };   // declarados: cuadros que dice la cabecera (0 = los que hay)
+struct FakeCfg { int frames = 10, codedW = 128, codedH = 64, cropW = 100, cropH = 60, colorFormat = 21; int64_t pts0 = 1000000, dt = 40000; bool entrega709 = false; int declarados = 0; bool rechazaFd = false, rechazaRuta = false; int usosFd = 0, usosRuta = 0; };   // declarados: cuadros que dice la cabecera (0 = los que hay); rechaza*: el sistema se niega a abrir por descriptor o por ruta
 inline FakeCfg& fakeCfg() { static FakeCfg c; return c; }
 
 struct AMediaFormat { std::map<std::string, int64_t> n; std::map<std::string, std::string> s; };
@@ -24,7 +24,8 @@ struct AMediaCodec { std::deque<int> pend; bool eos = false, formatoEnviado = fa
 
 inline AMediaExtractor* AMediaExtractor_new() { return new AMediaExtractor(); }
 inline media_status_t AMediaExtractor_delete(AMediaExtractor* e) { delete e; return 0; }
-inline media_status_t AMediaExtractor_setDataSource(AMediaExtractor*, const char*) { return 0; }
+inline media_status_t AMediaExtractor_setDataSource(AMediaExtractor*, const char*) { fakeCfg().usosRuta++; return fakeCfg().rechazaRuta ? -10000 : 0; }
+inline media_status_t AMediaExtractor_setDataSourceFd(AMediaExtractor*, int fd, off64_t, off64_t largo) { fakeCfg().usosFd++; return (fakeCfg().rechazaFd || fd < 0 || largo <= 0) ? -10000 : 0; }
 inline size_t AMediaExtractor_getTrackCount(AMediaExtractor*) { return 2; }
 inline AMediaFormat* AMediaExtractor_getTrackFormat(AMediaExtractor*, size_t i) {
     auto* f = new AMediaFormat();

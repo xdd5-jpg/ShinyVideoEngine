@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -28,6 +29,9 @@
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaExtractor.h>
 #include <media/NdkMediaFormat.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #define SC_MP4_ANDROID 1
 #endif
 
@@ -61,6 +65,33 @@ static std::string minusculas(std::string s) {
     return s;
 }
 
+enum class Tipo { Gif, Video, Imagen, Otro };
+
+// el tipo se saca de los primeros bytes y no de la extension: hay apps que guardan como ".gif" un mp4
+// (Telegram, Tenor) y archivos sin extension. Si algo falla, err explica el motivo y el tipo no vale
+static Tipo tipoDeArchivo(const std::filesystem::path& ruta, std::string& err) {
+    errno = 0;
+    std::ifstream in(ruta, std::ios::binary);
+    if (!in) {
+        const int e = errno;
+        err = std::string("no se pudo abrir el archivo (") + (e ? std::strerror(e) : "no existe o no hay permiso") + "): " + ruta.string();
+        return Tipo::Otro;
+    }
+    unsigned char b[16] = {};
+    in.read(reinterpret_cast<char*>(b), sizeof b);
+    const size_t n = size_t(in.gcount());
+    if (n == 0) { err = "el archivo esta vacio"; return Tipo::Otro; }
+    auto es = [&](size_t i, const char* s) { const size_t l = std::strlen(s); return i + l <= n && std::memcmp(b + i, s, l) == 0; };
+    if (es(0, "GIF8")) return Tipo::Gif;
+    if (es(4, "ftyp") || es(4, "moov") || es(4, "mdat") || es(4, "wide") || es(4, "free")) return Tipo::Video;   // mp4, mov, m4v, 3gp
+    if (n >= 4 && b[0] == 0x1A && b[1] == 0x45 && b[2] == 0xDF && b[3] == 0xA3) return Tipo::Video;           // webm, mkv
+    if ((n >= 4 && b[0] == 0x89 && es(1, "PNG")) || (n >= 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF) || (es(0, "RIFF") && es(8, "WEBP")))
+        return Tipo::Imagen;
+    return minusculas(ruta.extension().string()) == ".gif" ? Tipo::Gif : Tipo::Otro;   // Otro: se le deja al sistema
+}
+
+static const char* kSoloImagen = "es una imagen fija (PNG, JPG o WebP). El mod necesita un GIF animado o un video (mp4, mov, webm, mkv)";
+
 #ifdef SC_MP4_ANDROID
 namespace mp4 {
 
@@ -70,14 +101,39 @@ struct Extractor {
     AMediaExtractor* ex = nullptr;
     AMediaFormat* fmt = nullptr;
     int pista = -1;
+    int fd = -1;
     std::string mime;
     ~Extractor() {
         if (fmt) AMediaFormat_delete(fmt);
         if (ex) AMediaExtractor_delete(ex);
+        if (fd >= 0) ::close(fd);
     }
     bool abrir(const std::string& ruta, std::string& err) {
-        ex = AMediaExtractor_new();
-        if (AMediaExtractor_setDataSource(ex, ruta.c_str()) != AMEDIA_OK) { err = "no se pudo abrir el archivo de video"; return false; }
+        // se abre aqui el archivo: si falla se sabe el motivo exacto, y con un descriptor el sistema no tiene que
+        // volver a resolver la ruta (en Android reciente eso es lo que suele fallar). Si lo rechaza, se prueba con la ruta
+        errno = 0;
+        fd = ::open(ruta.c_str(), O_RDONLY);
+        if (fd < 0) {
+            const int e = errno;
+            err = std::string("no se pudo abrir el archivo (") + (e ? std::strerror(e) : "sin permiso") + "): " + ruta;
+            return false;
+        }
+        struct stat st {};
+        const off64_t largo = fstat(fd, &st) == 0 ? off64_t(st.st_size) : 0;
+        media_status_t r = -1;
+        if (largo > 0) {
+            ex = AMediaExtractor_new();
+            r = ex ? AMediaExtractor_setDataSourceFd(ex, fd, 0, largo) : -1;
+            if (r != AMEDIA_OK && ex) { AMediaExtractor_delete(ex); ex = nullptr; }
+        }
+        if (r != AMEDIA_OK) {
+            ex = AMediaExtractor_new();
+            r = ex ? AMediaExtractor_setDataSource(ex, ruta.c_str()) : -1;
+        }
+        if (r != AMEDIA_OK) {
+            err = "el sistema no reconoce ese archivo como video (codigo " + std::to_string(int(r)) + "): " + ruta;
+            return false;
+        }
         size_t n = AMediaExtractor_getTrackCount(ex);
         for (size_t i = 0; i < n; i++) {
             AMediaFormat* f = AMediaExtractor_getTrackFormat(ex, i);
@@ -254,11 +310,14 @@ static void trabajo(Trabajo& t) {
     auto fallo = [&](const std::string& m) { t.error = m; t.falla = true; };
 
     estado("Leyendo el archivo", 0);
-    const std::string ext = minusculas(t.ruta.extension().string());
+    std::string errTipo;
+    const Tipo tipo = tipoDeArchivo(t.ruta, errTipo);
+    if (!errTipo.empty()) return fallo(errTipo);
+    if (tipo == Tipo::Imagen) return fallo(kSoloImagen);
     std::vector<u8> bytes;
     int sw = 0, sh = 0;
     double durSeg = 0;
-    const bool esGif = ext == ".gif";
+    const bool esGif = tipo == Tipo::Gif;
     if (esGif) {
         std::ifstream in(t.ruta, std::ios::binary);
         if (!in) return fallo("no se pudo abrir el archivo");
@@ -766,7 +825,13 @@ protected:
                 if (!r.isOk()) { FLAlertLayer::create("Archivo", "No se pudo abrir el selector de archivos", "OK")->show(); return; }
                 auto v = r.unwrap();
                 if (!v) return;
-                self->ruta_ = std::filesystem::path(v->string());
+                // se mira el archivo ahora, no al darle a Generar: asi el aviso sale en cuanto se elige
+                const std::filesystem::path elegida(v->string());
+                std::string motivo;
+                const Tipo tipo = tipoDeArchivo(elegida, motivo);
+                if (motivo.empty() && tipo == Tipo::Imagen) motivo = kSoloImagen;
+                if (!motivo.empty()) { FLAlertLayer::create("Archivo", motivo, "OK")->show(); return; }
+                self->ruta_ = elegida;
                 self->archivo_->setString(self->ruta_.filename().string().c_str());
                 self->archivo_->limitLabelWidth(190.f, 0.7f, 0.2f);
             });

@@ -83,6 +83,26 @@ static void t_archivos() {
         correrYEsperar(t5);
         chequear(t5->falla && !t5->error.empty(), "video en una plataforma sin lector MP4: error claro", t5->error);
     }
+    {   // el tipo sale del contenido, no de la extension
+        auto t = preparar(guardar("sin_extension", gif));
+        correrYEsperar(t);
+        chequear(!t->falla && t->res.ok, "un GIF guardado sin extension se lee igual", t->error);
+        auto t2 = preparar(guardar("gif_disfrazado.mp4", gif));
+        correrYEsperar(t2);
+        chequear(!t2->falla && t2->res.ok, "un GIF con extension .mp4 se lee como GIF", t2->error);
+        const std::vector<unsigned char> png = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, 'I', 'H', 'D', 'R'};
+        const std::vector<unsigned char> jpg = {0xFF, 0xD8, 0xFF, 0xE0, 0, 16, 'J', 'F', 'I', 'F', 0, 1, 1, 0, 0, 1};
+        const std::vector<unsigned char> webp = {'R', 'I', 'F', 'F', 40, 0, 0, 0, 'W', 'E', 'B', 'P', 'V', 'P', '8', ' '};
+        for (auto& [nombre, datos] : std::vector<std::pair<std::string, std::vector<unsigned char>>>{{"foto.png", png}, {"foto.jpg", jpg}, {"foto.webp", webp}, {"png_con_nombre_de_gif.gif", png}}) {
+            auto ti = preparar(guardar(nombre, datos));
+            correrYEsperar(ti);
+            chequear(ti->falla && ti->res.nivel.empty() && ti->error.find("imagen fija") != std::string::npos, "imagen fija (" + nombre + "): se explica que hace falta un GIF o un video", ti->error);
+        }
+        auto tn = preparar(carpeta / "no_existe.mp4");
+        correrYEsperar(tn);
+        chequear(tn->falla && tn->error.find("no se pudo abrir el archivo") != std::string::npos && tn->error.find("No such file") != std::string::npos,
+                 "archivo inexistente: el error trae el motivo del sistema y la ruta", tn->error);
+    }
     {   // estimar y tramo
         auto t = preparar(carpeta / "ok.gif");
         t->soloEstimar = true;
