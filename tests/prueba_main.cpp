@@ -214,12 +214,262 @@ static void t_insercion() {
     }
 }
 
+
+static bool contiene(const std::string& s, const std::string& q) { return s.find(q) != std::string::npos; }
+
+// espera a que el hilo termine, con tope; devuelve los segundos que tardo (o -1 si se paso del tope)
+static double esperarFin(const std::shared_ptr<Trabajo>& t, double tope) {
+    sc::Cronometro c;
+    while (!t->terminado) {
+        if (c.seg() > tope) return -1;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return c.seg();
+}
+
+static void t_progreso() {
+    std::printf("\n== barra de progreso unica, registro y guardado del nivel ==\n");
+    diario::iniciar((carpeta / "registro.log").string());
+    const gifw::Sintetico g{160, 90, 48};
+    const fs::path ruta = guardar("prog.gif", gifw::escribir(g.gif()));
+    {
+        auto t = preparar(ruta);
+        t->archivoActivo = (carpeta / "activo.tmp").string();
+        t->archivoNivel = (carpeta / "ultimo.scn").string();
+        t->archivoMarca = (carpeta / "marca.tmp").string();
+        { std::ofstream(t->archivoMarca) << "SIN1\nesperados=5\nbase=0\nhechos=1\n"; }   // una insercion vieja de otro nivel
+        std::thread(correr, t).detach();
+        std::vector<std::pair<double, std::string>> m;
+        std::vector<double> instantes;
+        bool vioActivo = false;
+        sc::Cronometro c;
+        while (!t->terminado) {
+            {
+                std::lock_guard<std::mutex> lk(t->mx);
+                m.push_back({t->frac, t->etapa});
+                instantes.push_back(c.seg());
+            }
+            vioActivo = vioActivo || fs::exists(t->archivoActivo);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        const double total = c.seg();
+        bool sube = true, menorQue1 = true;
+        double ultimoCambio = 0, silencio = 0, prev = -1;
+        std::set<std::string> etiquetas;
+        for (size_t i = 0; i < m.size(); i++) {
+            if (i && m[i].first + 1e-12 < m[i - 1].first) sube = false;
+            if (m[i].first >= 1.0) menorQue1 = false;
+            if (m[i].first != prev) { silencio = std::max(silencio, instantes[i] - ultimoCambio); ultimoCambio = instantes[i]; prev = m[i].first; }
+            etiquetas.insert(m[i].second.substr(0, m[i].second.find('(')));
+        }
+        silencio = std::max(silencio, total - ultimoCambio);
+        bool todasConEtapa = true;
+        for (auto& e : etiquetas) if (!contiene(e, "Etapa ") && !contiene(e, "Guardando") && !contiene(e, "Preparando")) todasConEtapa = false;
+        chequear(!t->falla && t->res.ok, "el trabajo con barra termina bien", t->error);
+        chequear(sube, "la barra nunca retrocede", num(double(m.size())) + " muestras");
+        chequear(menorQue1, "mientras corre nunca marca 100%");
+        chequear(!m.empty() && m.front().first < 0.1 && m.back().first > 0.5, "va de casi 0 hasta mas de la mitad dentro de lo que se alcanza a ver",
+                 num(m.front().first * 100) + "% .. " + num(m.back().first * 100) + "%");
+        chequear(etiquetas.size() >= 6, "muestra varias etapas con su nombre", num(double(etiquetas.size())) + " distintas");
+        chequear(todasConEtapa, "cada etiqueta dice 'Etapa x de y'");
+        {
+            bool de8 = false;
+            for (auto& e : etiquetas) if (contiene(e, " de 8")) de8 = true;
+            chequear(de8, "el total de etapas incluye la lectura del archivo (x de 8)");
+        }
+        chequear(silencio < 0.35 * total + 0.25, "no se queda mudo: el mayor tramo sin cambiar la barra es corto", num(silencio, "%.2f s") + " de " + num(total, "%.2f s"));
+        chequear(vioActivo && !fs::exists(t->archivoActivo), "la marca de trabajo en curso existe mientras corre y desaparece al terminar");
+        chequear(!fs::exists(t->archivoMarca), "un nivel nuevo borra la marca de una insercion vieja");
+        NivelGuardado ng; std::string err;
+        const bool leido = cargarNivel(t->archivoNivel, ng, err);
+        chequear(leido && ng.nivel == t->res.nivel && ng.objetos == t->res.objetos && ng.disparadores == t->res.disparadores, "el nivel se guarda en el disco y se lee igual", err);
+        chequear(contiene(ng.origen, "prog.gif") && std::fabs(ng.duracion - t->res.duracionSeg) < 0.01, "el archivo guardado recuerda de donde salio y cuanto dura");
+        // cortado: no se acepta
+        std::ifstream in(t->archivoNivel, std::ios::binary);
+        std::string todo((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        in.close();
+        { std::ofstream o(carpeta / "cortado.scn", std::ios::binary); o.write(todo.data(), std::streamsize(todo.size() * 6 / 10)); }
+        NivelGuardado c2;
+        chequear(!cargarNivel(carpeta / "cortado.scn", c2, err) && contiene(err, "incompleto"), "un nivel guardado cortado se rechaza", err);
+        { std::ofstream o(carpeta / "otro.scn", std::ios::binary); o << "XXXX\n\n1,1,2,3;"; }
+        chequear(!cargarNivel(carpeta / "otro.scn", c2, err), "un archivo que no es de ShinyCons se rechaza", err);
+        chequear(!cargarNivel(carpeta / "no_existe.scn", c2, err), "sin archivo guardado no inventa nada", err);
+        std::string e2;
+        chequear(guardarNivel(carpeta / "sub" / "x.scn", 1, 0, 1.0, "a", "1,1,2,3;", e2) == false && !e2.empty(), "si no se puede escribir, lo dice", e2);
+        // el registro
+        std::ifstream lg(carpeta / "registro.log");
+        std::string log((std::istreambuf_iterator<char>(lg)), std::istreambuf_iterator<char>());
+        chequear(contiene(log, "generar:") && contiene(log, "lectura lista") && contiene(log, "motor: ok=1") && contiene(log, "nivel guardado") && contiene(log, "ram "),
+                 "el registro en disco deja lo que paso, con la memoria", num(double(log.size())) + " bytes");
+    }
+}
+
+static void t_cancelar() {
+    std::printf("\n== cancelar de verdad ==\n");
+    {   // durante la lectura de un GIF grande
+        const fs::path ruta = guardar("grande_c.gif", gifw::escribir(gifw::variado(256, 192, 500, 3)));
+        auto t = preparar(ruta);
+        std::thread(correr, t).detach();
+        sc::Cronometro c;
+        bool leyendo = false;
+        while (!t->terminado && c.seg() < 5) {
+            { std::lock_guard<std::mutex> lk(t->mx); leyendo = contiene(t->etapa, "Decodificando") && t->frac > 0; }
+            if (leyendo) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        t->cancelar = true;
+        const double lat = esperarFin(t, 5);
+        chequear(leyendo && lat >= 0 && lat < 2.0, "cancelar durante la lectura del GIF: se detiene enseguida", num(lat, "%.2f s"));
+        chequear(!t->falla && t->res.cancelado && !t->res.ok && t->cola == nullptr, "queda como cancelado, sin error y sin nivel");
+    }
+    for (bool max : {false, true}) {   // durante el motor
+        auto t = preparar(carpeta / "prog.gif", max);
+        std::thread(correr, t).detach();
+        sc::Cronometro c;
+        while (!t->terminado && c.seg() < 20) {
+            double f; { std::lock_guard<std::mutex> lk(t->mx); f = t->frac; }
+            if (f > 0.25) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        const bool aun = !t->terminado;
+        t->cancelar = true;
+        const double lat = esperarFin(t, 15);
+        chequear(aun && lat >= 0 && lat < 4.0, std::string("cancelar con el motor al ~25%") + (max ? " en MAX" : "") + ": se detiene", num(lat, "%.2f s"));
+        chequear(!t->falla && t->res.cancelado && !t->res.ok && t->res.nivel.empty(), "no deja un nivel a medias ni marca error");
+    }
+    {   // cancelar y empezar otro: lo anterior no estorba
+        auto t = preparar(carpeta / "prog.gif");
+        std::thread(correr, t).detach();
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        t->cancelar = true;
+        esperarFin(t, 15);
+        auto u = preparar(carpeta / "prog.gif");
+        correrYEsperar(u);
+        chequear(u->res.ok && !u->res.cancelado, "tras cancelar, un trabajo nuevo con los mismos ajustes sale bien", u->error);
+    }
+}
+
+static void t_ajustes_fijos() {
+    std::printf("\n== ajustes fijados a mano: no se baja la calidad sin preguntar ==\n");
+    const fs::path ruta = carpeta / "prog.gif";
+    long necesarios = 0;
+    int gw = 0;
+    {
+        auto t = preparar(ruta);
+        t->aj.ladoLargo = 96; t->aj.colores = 64; t->aj.fijarManual = true; t->aj.presupuesto = 2000;
+        correrYEsperar(t);
+        necesarios = t->res.necesarios;
+        chequear(!t->falla && !t->res.ok && necesarios > 2000, "no cabe con lo fijado: no hay nivel y dice cuantos objetos hacen falta", num(double(necesarios)) + " necesarios, limite 2000");
+        chequear(contiene(t->res.error, "faltan") && contiene(t->res.error, "No se redujo nada"), "el mensaje explica cuantos faltan y que no se toco nada", t->res.error);
+        chequear(t->res.nivel.empty() && t->cola != nullptr, "no se genera nada y se conserva lo ya leido para reintentar");
+        const std::string q = textoMasObjetos(t->res, 2000);
+        chequear(contiene(q, "objetos mas") && contiene(q, "Deseas continuar") && contiene(q, num(double(necesarios - 2000))), "la pregunta pide el numero de objetos que faltan y si desea continuar", q);
+        // reintento con el limite subido, reutilizando la cola
+        auto t2 = preparar(ruta);
+        t2->aj = t->aj;
+        t2->aj.presupuesto = ((necesarios + 999) / 1000) * 1000;
+        t2->colaPrevia = std::move(t->cola);
+        t2->infPrevia = t->inf;
+        t2->previaEnDisco = t->colaEnDiscoUsada;
+        correrYEsperar(t2);
+        gw = t2->res.p.gw;
+        chequear(t2->res.ok && t2->res.objetos + t2->res.disparadores <= t2->aj.presupuesto, "con el limite que se pidio entra y no lo pasa", num(double(t2->res.objetos + t2->res.disparadores)) + " de " + num(double(t2->aj.presupuesto)));
+        chequear(t2->decodSeg == 0 && gw == 96, "el reintento no vuelve a leer el archivo y respeta la resolucion fijada (96)", "rejilla " + num(gw));
+    }
+    {   // sin fijar nada el motor si adapta, como antes
+        auto t = preparar(ruta);
+        t->aj.presupuesto = 2000;
+        correrYEsperar(t);
+        chequear(!t->falla && (t->res.ok || t->res.necesarios == 0), "sin ajustes fijados el motor sigue adaptando por su cuenta", t->res.ok ? "entro" : t->res.error);
+    }
+    {   // MAX con ajustes fijados
+        auto t = preparar(ruta, true);
+        t->aj.ladoLargo = 96; t->aj.fijarManual = true; t->aj.presupuesto = 2000;
+        correrYEsperar(t);
+        chequear(!t->falla && !t->res.ok && t->res.necesarios > 2000, "MAX con resolucion fijada y limite corto: no la baja, pide mas objetos", num(double(t->res.necesarios)));
+        auto u = preparar(ruta, true);
+        u->aj.ladoLargo = 96; u->aj.fijarManual = true; u->aj.presupuesto = 400000;
+        correrYEsperar(u);
+        chequear(u->res.ok && u->res.p.gw == 96, "MAX con la misma resolucion y limite amplio: la respeta", "rejilla " + num(u->res.p.gw));
+    }
+}
+
+static void t_insercion_adaptativa() {
+    std::printf("\n== insercion adaptativa, continuar y marcas ==\n");
+    {   // modelo de editor: 2 ms fijos + 0.02 ms por objeto. Objetivo 14 ms -> unos 600 objetos
+        Insercion in;
+        for (int i = 0; i < 40; i++) in.ajustar(2.0 + 0.02 * in.porTanda);
+        chequear(in.porTanda > 450 && in.porTanda < 800, "editor rapido: la tanda se estabiliza cerca de lo que cabe en el tiempo objetivo", num(in.porTanda));
+        const int a = in.porTanda;
+        in.ajustar(2.0 + 0.02 * in.porTanda);
+        chequear(std::abs(in.porTanda - a) <= a / 10 + 2, "una vez estable no oscila", num(in.porTanda));
+    }
+    {   // editor lento: baja hasta el minimo y se queda ahi
+        Insercion in;
+        for (int i = 0; i < 40; i++) in.ajustar(0.5 * in.porTanda);
+        chequear(in.porTanda == in.minTanda, "editor muy lento: la tanda baja hasta el minimo", num(in.porTanda));
+    }
+    {   // editor muy rapido: sube pero con tope
+        Insercion in;
+        for (int i = 0; i < 60; i++) in.ajustar(1.0);
+        chequear(in.porTanda == in.maxTanda, "editor muy rapido: sube hasta el tope", num(in.porTanda));
+        const int antes = in.porTanda; in.ajustar(0); in.ajustar(-3);
+        chequear(in.porTanda == antes, "un tiempo invalido no cambia la tanda");
+    }
+    {   // los saltos no son bruscos
+        Insercion in; const int a = in.porTanda;
+        in.ajustar(1000.0);
+        chequear(in.porTanda >= a / 2 - 1, "una tanda lenta aislada no hunde el tamano de golpe", num(in.porTanda));
+    }
+    {   // continuar desde donde se corto
+        std::string n;
+        for (int i = 0; i < 20; i++) n += "1,1,2," + std::to_string(i) + ";";
+        Insercion in; in.porTanda = 6;
+        chequear(in.iniciar(n, 20, 7), "se puede continuar desde el objeto 7 de 20", in.error);
+        std::string primera; long total = 0; bool ok = true; int k = 0;
+        while (ok && !in.fin) ok = in.paso([&](const std::string& s) { if (!k++) primera = s; total += Insercion::contar(s); return Insercion::contar(s); });
+        chequear(ok && in.fin && total == 13 && in.hechos() == 20 && primera.rfind("1,1,2,7;", 0) == 0, "manda solo los 13 que faltan, empezando justo en el 7", primera.substr(0, 12));
+        Insercion malo;
+        chequear(!malo.iniciar(n, 20, 20) && !malo.iniciar(n, 20, -1) && !malo.iniciar(n, 20, 99), "continuar desde un punto imposible se rechaza");
+        Insercion cero; chequear(cero.iniciar(n, 20, 0) && cero.previos == 0, "desde 0 es la insercion completa de siempre");
+    }
+    {   // memoria
+        Insercion in;
+        chequear(in.pocaMemoria(100 * 1024) && !in.pocaMemoria(2000 * 1024) && !in.pocaMemoria(0), "poca memoria libre se detecta; sin dato no se frena");
+        in.ramMinKb = 0;
+        chequear(!in.pocaMemoria(10), "con la comprobacion apagada no frena");
+    }
+    {   // marca de insercion
+        const std::string r = (carpeta / "insercion.pendiente").string();
+        MarcaInsercion m; m.esperados = 1234; m.base = 56; m.hechos = 700;
+        escribirMarca(r, m);
+        MarcaInsercion l;
+        chequear(leerMarca(r, l) && l.esperados == 1234 && l.base == 56 && l.hechos == 700, "la marca de insercion se escribe y se lee");
+        { std::ofstream o(r, std::ios::trunc); o << "basura\n"; }
+        MarcaInsercion x;
+        chequear(!leerMarca(r, x), "una marca que no es de ShinyCons se ignora");
+        borrarMarca(r);
+        chequear(!fs::exists(r) && !leerMarca(r, x), "la marca se borra");
+    }
+    {   // aviso de objetos de mas
+        sc::Resultado r; r.necesarios = 200000;
+        const std::string q = textoMasObjetos(r, 80000);
+        chequear(contiene(q, "120000 objetos mas") && contiene(q, "Ojo"), "con muchos objetos la pregunta avisa del riesgo en el telefono");
+        r.necesarios = 90000;
+        chequear(!contiene(textoMasObjetos(r, 80000), "Ojo"), "con pocos no mete miedo");
+    }
+}
+
 int main() {
     carpeta = fs::temp_directory_path() / ("shinycons_prueba_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     fs::create_directories(carpeta);
     t_archivos();
     t_grande();
     t_insercion();
+    t_progreso();
+    t_cancelar();
+    t_ajustes_fijos();
+    t_insercion_adaptativa();
     std::error_code ec;
     fs::remove_all(carpeta, ec);
     std::printf("\nresumen: %d ok, %d fallas\n", bien, mal);

@@ -347,7 +347,9 @@ inline bool lzwGif(int minBits, const std::vector<u8>& in, std::vector<u8>& out,
 // Devuelve true solo si el archivo esta completo: todos los bloques enteros y la marca de fin (0x3B) al final.
 // Si se corta o hay datos danados devuelve false y deja en err que paso y cuantos cuadros se alcanzaron a leer;
 // esos cuadros ya se entregaron al sumidero, pero quien llama no debe tratarlos como el video completo.
-inline bool decodificarGif(const u8* d, size_t n, const SumideroRgba& salida, std::string& err, int* leidos = nullptr) {
+// cancelar se mira entre cuadros y devuelve false con err = "cancelado"; avance recibe la fraccion de bytes leidos
+inline bool decodificarGif(const u8* d, size_t n, const SumideroRgba& salida, std::string& err, int* leidos = nullptr,
+                           const std::atomic<bool>* cancelar = nullptr, const std::function<void(double)>& avance = nullptr) {
     int nFrames = 0;
     auto falla = [&](const std::string& m) {
         err = m;
@@ -376,6 +378,8 @@ inline bool decodificarGif(const u8* d, size_t n, const SumideroRgba& salida, st
     };
     bool fin = false;
     while (!fin) {
+        if (cancelar && cancelar->load()) return falla("cancelado");
+        if (avance && n) avance(double(i) / double(n));
         if (i >= n) return falla("GIF truncado: el archivo termina sin la marca de fin, la descarga o la copia se cortaron");
         u8 b = d[i++];
         if (b == 0x3B) { fin = true; break; }
@@ -606,6 +610,9 @@ struct Ajustes {
     double escalaTol = 1.0;
     double escalaHys = 1.0;
     int hilos = 0;           // 0 = automatico
+    // true cuando el usuario fijo a mano resolucion, fps o colores: no se recorta nada por cuenta propia y, si no cabe en el
+    // presupuesto, el resultado dice cuantos objetos hacen falta (Resultado::necesarios) para que el usuario decida
+    bool fijarManual = false;
 };
 
 struct Param {
@@ -690,12 +697,16 @@ struct Analisis {
     int nCortes = 0;
 };
 
-inline Analisis analizar(const Cola& c, const std::vector<int>& sel, int hilos = 1) {
+// prog recibe la fraccion hecha y devuelve false si hay que parar (cancelacion)
+inline Analisis analizar(const Cola& c, const std::vector<int>& sel, int hilos = 1, const std::function<bool(double)>& prog = nullptr) {
     Analisis a;
     int n = int(sel.size());
     a.cambio.assign(n, 0); a.fraccion.assign(n, 0); a.corte.assign(n, 0);
     size_t bc = c.bytesCuadro();
+    std::atomic<int> hechos{0};
+    std::atomic<bool> parar{false};
     paraleloFor(n - 1, hilos, [&](int k) {
+        if (parar) return;
         int i = k + 1;
         std::vector<u8> A(bc), B(bc);
         c.leer(sel[i - 1], A.data()); c.leer(sel[i], B.data());
@@ -706,6 +717,10 @@ inline Analisis analizar(const Cola& c, const std::vector<int>& sel, int hilos =
         }
         a.cambio[i] = float(suma / (cel * 3 * 255.0));
         a.fraccion[i] = float(double(cam) / cel);
+        if (prog) {
+            const int h = ++hechos;
+            if (h % 8 == 0 && !prog(double(h) / std::max(1, n - 1))) parar = true;
+        }
     });
     int quietos = 0; double s = 0;
     for (int i = 1; i < n; i++) {
@@ -1669,7 +1684,8 @@ using FuenteRec = std::function<void(i64 us, std::vector<u8>& rgb)>;
 
 // compara lo que reproduce el nivel con los cuadros de la cola. Si hay demasiados cuadros evalua
 // ventanas de 8 seguidos repartidas por todo el video (los pares consecutivos hacen falta para parpadeo y movimiento)
-inline Evaluacion evaluar(const Cola& c, const FuenteRec& rec, int hilos, int maxEval = 480, int desde = 0, int hasta = -1) {
+inline Evaluacion evaluar(const Cola& c, const FuenteRec& rec, int hilos, int maxEval = 480, int desde = 0, int hasta = -1,
+                          const std::function<bool(double)>& prog = nullptr) {
     Evaluacion ev;
     int a0 = std::max(0, desde), b0 = hasta < 0 ? c.n() : std::min(hasta, c.n());
     int n = b0 - a0;
@@ -1692,6 +1708,7 @@ inline Evaluacion evaluar(const Cola& c, const FuenteRec& rec, int hilos, int ma
     Cuadro previo;
     const size_t LOTE = 16;
     for (size_t k0 = 0; k0 < pos.size(); k0 += LOTE) {
+        if (prog && !prog(double(k0) / double(pos.size()))) return ev;
         const size_t cnt = std::min(LOTE, pos.size() - k0);
         std::vector<std::vector<u8>> R(cnt), S(cnt);
         for (size_t j = 0; j < cnt; j++) {
@@ -2077,6 +2094,7 @@ struct Resultado {
     Verificacion ver;
     long objetos = 0, disparadores = 0, grupos = 0;
     long estimado = 0;                 // solo cuando se pidio estimar
+    long necesarios = 0;               // con ajustes fijados a mano: presupuesto que haria falta (0 = no aplica)
     std::vector<Decision> decisiones;
     Bench bench;
     int reanudados = 0;
@@ -2134,6 +2152,7 @@ struct Opciones {
     int abortarTrasTrozos = -1;     // solo pruebas: corta el proceso como si se hubiera caido
     bool soloEstimar = false;
     long limiteRamKb = 0;
+    int etapasPrevias = 0;          // etapas que el que llama ya conto antes (por ejemplo decodificar), solo afecta al texto "Etapa x de y"
 };
 
 // ---------------------------------------------------------------- el motor
@@ -2196,6 +2215,7 @@ public:
 
     Resultado correr() {
         reloj_.reiniciar();
+        presPasadas_ = 0; gMax_ = 0;
         const double cpu0 = cpuSeg();
         Resultado& r = r_;
         r.ajustes = a_;
@@ -2209,7 +2229,8 @@ public:
 
         Cronometro et;
         sel_ = seleccionar(cola(), p_.fpsTope);
-        an_ = analizar(cola(), sel_, p_.hilos);
+        an_ = analizar(cola(), sel_, p_.hilos, [&](double f) { return avance("analisis", f); });
+        if (cancel_) return fin(cpu0, true);
         r.bench.etapas["analisis"] = et.seg();
         r.duracionSeg = double(cola().finUs) * 1e-6;
         {
@@ -2227,9 +2248,13 @@ public:
         r.p = p_;
         if (!cabe) {
             r.cabe = false;
-            char b[320];
-            std::snprintf(b, sizeof b, "no cabe en %ld objetos ni con el recorte maximo permitido del perfil (estimado %ld). Opciones: perfil mas bajo, limite mayor, o un video mas corto",
-                          a_.presupuesto, r.estimado);
+            char b[360];
+            if (r.necesarios > 0)
+                std::snprintf(b, sizeof b, "con los ajustes que fijaste se necesitan unos %ld objetos y el limite es %ld (faltan %ld). No se redujo nada por cuenta propia",
+                              r.necesarios, a_.presupuesto, r.necesarios - a_.presupuesto);
+            else
+                std::snprintf(b, sizeof b, "no cabe en %ld objetos ni con el recorte maximo permitido del perfil (estimado %ld). Opciones: perfil mas bajo, limite mayor, o un video mas corto",
+                              a_.presupuesto, r.estimado);
             r.error = b;
             nota("presupuesto", r.error);
             return fin(cpu0, false);
@@ -2242,7 +2267,7 @@ public:
         {
             std::unique_ptr<Checkpoint> ck;
             if (!op_.checkpoint.empty()) ck.reset(new Checkpoint(op_.checkpoint, huella()));
-            if (!planificarTodo(p_, ck.get(), ts, true)) return fin(cpu0, true);
+            if (!planificarTodo(p_, ck.get(), ts, "plan")) return fin(cpu0, true);
         }
         r.bench.etapas["plan"] = et.seg();
         r.trozos = ts;
@@ -2251,7 +2276,15 @@ public:
         et.reiniciar();
         std::vector<EvTrozo> evs(ts.size());
         std::vector<Param> pcs(ts.size(), p_);
-        paraleloFor(int(ts.size()), p_.hilos, [&](int i) { evs[i] = evaluarTrozo(ts[i]); });
+        {
+            std::atomic<int> revisados{0};
+            const double nT = double(std::max<size_t>(1, ts.size()));
+            paraleloFor(int(ts.size()), p_.hilos, [&](int i) {
+                if (cancel_) return;
+                evs[i] = evaluarTrozo(ts[i]);
+                avance("revision", double(++revisados) / nT);
+            });
+        }
         if (!avance("revision", 1.0)) return fin(cpu0, true);
         r.bench.etapas["revision"] = et.seg();
 
@@ -2260,15 +2293,28 @@ public:
         r.bench.etapas["optimizacion"] = et.seg();
         if (cancel_) return fin(cpu0, true);
         r.trozos = ts;
+        if (a_.fijarManual && contar(ts) > a_.presupuesto) {
+            // lo estimado cabia pero el plan real no: con ajustes fijos no se recorta, se pregunta
+            marcarNecesarios(contar(ts), 0.97);
+            r.cabe = false;
+            r.error = "con los ajustes que fijaste el nivel real tiene " + std::to_string(contar(ts)) + " objetos y el limite es " + std::to_string(a_.presupuesto)
+                      + " (hace falta un limite de unos " + std::to_string(r.necesarios) + "). No se redujo nada por cuenta propia";
+            return fin(cpu0, false);
+        }
 
         // ensamblado, validacion y reparacion
         et.reiniciar();
+        avance("validacion", 0.0);
         std::vector<ObjP> objs = ensamblar(ts);
+        avance("validacion", 0.15);
         std::string nivel = serializarTodo(objs, d_);
+        avance("validacion", 0.45);
         std::vector<ObjP> leidos;
         Verificacion ver;
         parsearNivel(nivel, leidos, ver);
+        avance("validacion", 0.7);
         validarObjetos(leidos, d_, p_, op_.lim, ver);
+        if (!avance("validacion", 0.9)) return fin(cpu0, true);
         r.bench.errores = ver.errores;
         for (auto& h : ver.items) if (h.error) nota("validador", "[" + h.codigo + "] " + h.texto);
         int pasadas = 0;
@@ -2284,6 +2330,7 @@ public:
         if (pasadas) nivel = serializarTodo(leidos, d_);
         r.ver = ver;
         r.bench.etapas["validacion"] = et.seg();
+        avance("validacion", 1.0);
         if (!ver.limpio()) {
             r.error = "el nivel generado no pasa la validacion y no se pudo reparar";
             r.objs = leidos;
@@ -2300,7 +2347,8 @@ public:
         {
             Reproductor rp(leidos, d_, p_.gw, p_.gh, p_.celda);
             FuenteRec rec = [&](i64 us, std::vector<u8>& out) { rp.avanzarA(d_.xDe(us)); rp.dibujar(out); };
-            Evaluacion ev = evaluar(cola(), rec, p_.hilos, op_.maxEval);
+            Evaluacion ev = evaluar(cola(), rec, p_.hilos, op_.maxEval, 0, -1, [&](double f) { return avance("evaluacion", f); });
+            if (cancel_) return fin(cpu0, true);
             long capas = 0; for (auto& t : ts) capas += long(t.capas);
             double fpsEf = r.duracionSeg > 0 ? double(capas + long(ts.size())) / r.duracionSeg : 0;
             r.met = agregar(ev, 0, ev.m.size(), fpsEf);
@@ -2355,6 +2403,33 @@ private:
 
     void nota(const std::string& q, const std::string& t) { r_.decisiones.push_back({q, t}); }
 
+    // Etapas en el orden en que corren. Los pesos son el reparto del tiempo medido con tests/etapas.cpp en GIF reales
+    // (ver PRUEBAS.md); en MAX casi todo el tiempo se va en buscar la exigencia que cabe, y eso cambia el reparto.
+    struct DefEtapa { const char* clave; const char* texto; double pesoNormal, pesoMax; };
+    static constexpr int kEtapas = 7;
+    static const DefEtapa* defEtapas() {
+        static const DefEtapa t[kEtapas] = {
+            {"analisis", "Analizando los cuadros", 1, 0.5},
+            {"presupuesto", "Ajustando al limite de objetos", 27, 52},
+            {"plan", "Construyendo el nivel", 27, 12},
+            {"revision", "Revisando cada trozo", 22, 7},
+            {"optimizacion", "Mejorando la calidad", 2, 17},
+            {"validacion", "Validando objetos y triggers", 2, 1},
+            {"evaluacion", "Comprobando el resultado final", 19, 10.5},
+        };
+        return t;
+    }
+    int presPasadas_ = 0;   // estimaciones completas ya hechas en la etapa de presupuesto
+    double gMax_ = 0;       // la barra nunca retrocede
+
+    // no se sabe de antemano cuantas pruebas hacen falta para ajustar el limite: la barra avanza con cada una y se acerca a
+    // su tope sin llegar hasta que la etapa termina de verdad
+    double localPres(double f) const {
+        const double u = presPasadas_ + std::min(1.0, std::max(0.0, f));
+        return u / (u + (p_.max ? 2.0 : 1.5));
+    }
+
+    // frac es el avance dentro de la etapa; al exterior sale el avance global del motor (0..1) con un texto que dice en que etapa va
     bool avance(const char* etapa, double frac) {
         std::lock_guard<std::mutex> g(mxProg_);
         if (cancel_) return false;
@@ -2363,9 +2438,34 @@ private:
             cancel_ = true; return false;
         }
         if (op_.progreso) {
-            double el = reloj_.seg();
-            double eta = frac > 0.03 ? el * (1 - frac) / frac : -1;
-            if (!op_.progreso(etapa, frac, eta)) cancel_ = true;
+            const DefEtapa* d = defEtapas();
+            double total = 0, base = 0, peso = 0;
+            int num = 0, cuenta = 0, actual = -1;
+            for (int i = 0; i < kEtapas; i++) {
+                if (op_.soloEstimar && i >= 2) break;
+                cuenta++;
+                const double pw = p_.max ? d[i].pesoMax : d[i].pesoNormal;
+                total += pw;
+                if (actual < 0 && std::strcmp(d[i].clave, etapa) == 0) { actual = i; peso = pw; num = cuenta; }
+                else if (actual < 0) base += pw;
+            }
+            frac = std::min(1.0, std::max(0.0, frac));
+            double g = actual >= 0 && total > 0 ? (base + peso * frac) / total : frac;
+            g = std::min(0.999, std::max(g, gMax_));
+            gMax_ = g;
+            char lbl[160];
+            if (actual < 0) std::snprintf(lbl, sizeof lbl, "%s", etapa);
+            else if (std::strcmp(etapa, "presupuesto") == 0) {
+                // frac mezcla las pruebas ya hechas con el avance de la actual (localPres); se separa para mostrar cuanto va de esta prueba
+                const double k = p_.max ? 2.0 : 1.5;
+                const double u = frac < 0.999 ? k * frac / (1.0 - frac) : double(presPasadas_) + 1.0;
+                const double enPrueba = std::min(1.0, std::max(0.0, u - double(presPasadas_)));
+                std::snprintf(lbl, sizeof lbl, "Etapa %d de %d: %s (prueba %d, %.0f%%)", num + op_.etapasPrevias, cuenta + op_.etapasPrevias, d[actual].texto, presPasadas_ + 1, enPrueba * 100.0);
+            }
+            else std::snprintf(lbl, sizeof lbl, "Etapa %d de %d: %s (%.0f%%)", num + op_.etapasPrevias, cuenta + op_.etapasPrevias, d[actual].texto, frac * 100.0);
+            const double el = reloj_.seg();
+            const double eta = g > 0.04 ? el * (1 - g) / g : -1;
+            if (!op_.progreso(lbl, g, eta)) cancel_ = true;
         }
         return !cancel_;
     }
@@ -2461,7 +2561,8 @@ private:
         return e;
     }
 
-    bool planificarTodo(const Param& p, Checkpoint* ck, std::vector<TrozoOut>& out, bool conProgreso) {
+    // etapa: nombre con el que se informa el avance ("plan" o "presupuesto"); nullptr = sin informar
+    bool planificarTodo(const Param& p, Checkpoint* ck, std::vector<TrozoOut>& out, const char* etapa) {
         const Cola& c = cola();
         const int n = int(sel_.size());
         std::vector<int> seg = segmentosDe(an_, n, op_.segMax);
@@ -2500,7 +2601,7 @@ private:
                 porSeg[size_t(s)].push_back(std::move(o));
                 int k = ++listos;
                 if (op_.abortarTrasTrozos >= 0 && k >= op_.abortarTrasTrozos) abortado = true;
-                if (conProgreso && !avance("plan", double(hechos) / std::max(1, n))) break;
+                if (etapa && !avance(etapa, std::strcmp(etapa, "plan") == 0 ? double(hechos) / std::max(1, n) : localPres(double(hechos) / std::max(1, n)))) break;
             }
         });
         if (abortado) { cancel_ = true; r_.error = "proceso interrumpido"; return false; }
@@ -2535,9 +2636,11 @@ private:
         if (n <= (p_.max ? std::min(op_.segMax, 480) : op_.segMax)) {
             std::vector<TrozoOut> ts;
             Opciones guardada = op_;
-            bool ok = planificarTodo(p, nullptr, ts, false);
+            bool ok = planificarTodo(p, nullptr, ts, "presupuesto");
             if (!ok) return -1;
+            presPasadas_++;
             cache_ = std::move(ts); cacheParam_ = p; cacheValida_ = true;
+            avance("presupuesto", localPres(0));
             return contar(cache_);
         }
         // video largo: sondas repartidas, se extrapola por segundo
@@ -2550,8 +2653,9 @@ private:
             int pos = ini;
             while (pos < fin) { Trozo t = pl.planearTrozo(pos, fin); objs += double(t.objetos + t.disparadores); pos = t.fin; }
             seg += double(c.pts[sel_[size_t(fin - 1)]] - c.pts[sel_[size_t(ini)]]) * 1e-6;
-            if (cancel_) return -1;
+            if (cancel_ || !avance("presupuesto", localPres(double(k + 1) / nS))) return -1;
         }
+        presPasadas_++;
         double total = double(c.finUs - c.pts[0]) * 1e-6;
         return seg > 0 ? long(objs / seg * total) : -1;
     }
@@ -2564,7 +2668,7 @@ private:
         nota("presupuesto", b);
         p_.fpsTope = nuevo;
         sel_ = seleccionar(cola(), p_.fpsTope);
-        an_ = analizar(cola(), sel_, p_.hilos);
+        an_ = analizar(cola(), sel_, p_.hilos, [&](double) { return !cancel_; });
         return true;
     }
 
@@ -2582,7 +2686,7 @@ private:
         ladoActual_ = lado;
         p_.gw = gw; p_.gh = gh; p_.celda = std::min(560.0 / gw, 312.0 / gh);
         sel_ = seleccionar(cola(), p_.fpsTope);
-        an_ = analizar(cola(), sel_, p_.hilos);
+        an_ = analizar(cola(), sel_, p_.hilos, [&](double) { return !cancel_; });
         return true;
     }
 
@@ -2600,14 +2704,15 @@ private:
         const double tope = double(B) * (largo ? 0.88 : 0.93);
         const double suelo = double(B) * 0.82;
         const double meta = 0.5 * (tope + suelo);
-        const double lamPiso = lamBase_ * 0.35, lamTope = lamBase_ * 16;
+        // con ajustes fijados no se sube la exigencia por encima de la base de MAX: solo se puede mejorar, nunca recortar
+        const double lamPiso = lamBase_ * 0.35, lamTope = lamBase_ * (a_.fijarManual ? 2 : 16);
         char b[300];
         int paso = 0;
         // un tope de fps por encima de los de la fuente no cambia ningun cuadro: se iguala sin gastar una estimacion
         if (f_.fpsMediana > 1 && p_.fpsTope > f_.fpsMediana + 0.5) {
             p_.fpsTope = std::ceil(f_.fpsMediana);
             sel_ = seleccionar(cola(), p_.fpsTope);
-            an_ = analizar(cola(), sel_, p_.hilos);
+            an_ = analizar(cola(), sel_, p_.hilos, [&](double) { return !cancel_; });
         }
         auto estimar = [&](double lam) {
             p_.lambda = lam;
@@ -2619,7 +2724,7 @@ private:
             return e;
         };
         // 1. nivel de rejilla y paleta
-        const bool libre = a_.ladoLargo == 0 && a_.colores == 0;
+        const bool libre = !a_.fijarManual && a_.ladoLargo == 0 && a_.colores == 0;
         if (libre) {
             const int lados[4] = {tablaMax().lado, 256, 224, 192}, cols[4] = {tablaMax().colores, 160, 128, 96};
             for (int n = 0; n < 4; n++) {
@@ -2672,6 +2777,11 @@ private:
                 return true;
             }
             p_.lambda = lamBase_;
+            if (a_.fijarManual) {
+                marcarNecesarios(long(estTope > 0 ? estTope : pts.back().est), 0.90);
+                r_.estimado = long(estTope > 0 ? estTope : pts.back().est);
+                return false;
+            }
             const double falta = std::max(1.05, (estTope > 0 ? estTope : pts.back().est) / meta);
             const double f = std::min(0.9, std::max(0.6, std::sqrt(1.0 / falta) * 1.05));
             if (ladoActual_ > lado0 * 0.65 && bajarResolucion(b, sizeof b, f)) continue;
@@ -2684,7 +2794,28 @@ private:
         return false;
     }
 
+    // objetos de presupuesto que harian falta para que lo estimado entre con holgura (margen: parte del limite que se usa como mucho)
+    void marcarNecesarios(long est, double margen = 0.95) {
+        r_.necesarios = ((long(double(est) / margen) + 999) / 1000) * 1000;
+        r_.cabe = false;
+    }
+
+    // ajustes fijados a mano: se estima una vez con lo elegido y no se toca nada
+    bool ajustarFijo() {
+        const long est = estimarObjetos(p_);
+        if (est < 0) return false;
+        r_.estimado = est;
+        char b[300];
+        std::snprintf(b, sizeof b, "ajustes fijados por el usuario: %ld objetos estimados para %ld permitidos (rejilla %dx%d, %.0f fps tope, %d colores); no se reduce nada",
+                      est, a_.presupuesto, p_.gw, p_.gh, p_.fpsTope, p_.colores);
+        nota("presupuesto", b);
+        if (est <= long(double(a_.presupuesto) * 0.97)) return true;
+        marcarNecesarios(est, 0.90);   // la estimacion suele quedarse un poco corta frente al plan real; asi la primera cifra que se pide suele bastar
+        return false;
+    }
+
     bool ajustarPresupuesto() {
+        if (a_.fijarManual && !p_.max) return ajustarFijo();
         if (p_.max) return ajustarPresupuestoMax();
         double lamMax = lamBase_ * 8;
         const int lado0 = ladoActual_;
@@ -2748,8 +2879,11 @@ private:
         Cronometro cr;
         long total = totalObjetos(ts);
         const int limiteTrozos = p_.max ? 1 << 30 : 16;
+        const double parteIter = p_.max ? 0.8 : 1.0;   // en MAX el ultimo tramo de la etapa es la compactacion
+        const int nIter = std::max(1, p_.iteraciones);
         for (int it = 0; it < p_.iteraciones; it++) {
             if (cancel_) return;
+            avance("optimizacion", parteIter * double(it) / nIter);
             if (op_.maxSegOpt > 0 && cr.seg() > op_.maxSegOpt) { nota("optimizador", "se detiene por el tope de tiempo"); break; }
             Metricas g = global(evs, 0);
             std::vector<Defecto> defs = diagnosticar(g, ob);
@@ -2765,7 +2899,9 @@ private:
             struct Prop { bool hay = false; TrozoOut t; EvTrozo ev; Param pc; double mejora = 0; };
             std::vector<Prop> props(malos.size());
             std::vector<double> fuerzas = p_.max ? std::vector<double>{0.5, 1.0, 2.0} : std::vector<double>{1.0};
+            std::atomic<int> hechosK{0};
             paraleloFor(int(malos.size()), p_.hilos, [&](int k) {
+                if (cancel_) return;
                 int i = malos[size_t(k)].second;
                 for (double f : fuerzas) {
                     Param pc = modificarParam(pcs[size_t(i)], nombre, f);
@@ -2778,7 +2914,10 @@ private:
                     Prop& pr = props[size_t(k)];
                     if (!pr.hay || mejora > pr.mejora) { pr.hay = true; pr.t = std::move(nuevo); pr.ev = std::move(ev); pr.pc = pc; pr.mejora = mejora; }
                 }
+                // cada trozo revisado mueve la barra: una pasada de MAX puede tardar varios segundos
+                avance("optimizacion", parteIter * (double(it) + double(++hechosK) / double(std::max<size_t>(1, malos.size()))) / nIter);
             });
+            if (cancel_) return;
             int aceptados = 0;
             double sumaMejora = 0;
             for (size_t k = 0; k < props.size(); k++) {
@@ -2807,7 +2946,13 @@ private:
             if (cancel_) return;
             struct Prop { bool hay = false; TrozoOut t; EvTrozo ev; Param pc; };
             std::vector<Prop> props(ts.size());
+            std::atomic<int> hechosC{0};
             paraleloFor(int(ts.size()), p_.hilos, [&](int i) {
+                if (cancel_) return;
+                struct Avanza {
+                    Motor& m; std::atomic<int>& h; int ronda; size_t n;
+                    ~Avanza() { m.avance("optimizacion", 0.8 + 0.1 * (ronda + double(++h) / double(std::max<size_t>(1, n)))); }
+                } avanza{*this, hechosC, ronda, ts.size()};
                 if (!diagnosticar(evs[size_t(i)].met, ob).empty()) return;
                 if (ts[size_t(i)].objetos < 40) return;
                 Param pc = pcs[size_t(i)];

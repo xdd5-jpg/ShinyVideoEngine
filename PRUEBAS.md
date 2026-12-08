@@ -11,6 +11,8 @@ g++ -std=c++17 -O2 -pthread -I src -o selftest tests/selftest.cpp
 g++ -std=c++20 -O2 -pthread -I src -o prueba_main tests/prueba_main.cpp
 g++ -std=c++20 -O2 -pthread -I src -I tests/fake_ndk -o prueba_mp4 tests/prueba_mp4.cpp
 g++ -std=c++17 -O2 -pthread -I src -o bench tests/bench.cpp
+g++ -std=c++17 -O2 -pthread -I src -o etapas tests/etapas.cpp
+g++ -std=c++20 -O2 -pthread -I src -o progreso_real tests/progreso_real.cpp
 
 (cd tests && ../selftest)            # motor, GIF, checkpoints, MAX (varios minutos)
 (cd tests && ../selftest gif)        # solo el decodificador de GIF
@@ -19,6 +21,8 @@ g++ -std=c++17 -O2 -pthread -I src -o bench tests/bench.cpp
 ./prueba_mp4
 g++ -std=c++23 -fsyntax-only -pthread -I tests/geode_falso -I src src/main.cpp
 ./bench --archivo ruta.gif 80000 uxpd
+./etapas ruta.gif 80000 max          # cuanto tarda cada etapa del motor (de ahi salen los pesos de la barra)
+./progreso_real ruta.gif max 150000  # sigue la barra de progreso real: retrocesos y tramos sin cambio
 ./bench todas 100000 0 0 uxpd
 ```
 
@@ -30,12 +34,20 @@ prueba se imprime como OMITIDA y no cuenta como pasada. El workflow baja dos de 
 | Programa | Cubre |
 |---|---|
 | `selftest` | Decodificador GIF (multicuadro, cortado en varios puntos, danado, descriptor enorme, uno de 576 cuadros y 47 MB, reales), motor en los cuatro perfiles y MAX, validador, fps variables, checkpoints y reanudacion, estimacion de MAX |
-| `prueba_main` | La logica de `main.cpp` sin Geode: lectura de archivos, errores, que un GIF cortado no genere nivel, y la insercion por tandas con conteo, reversion y avisos |
+| `prueba_main` | La logica de `main.cpp` sin Geode: lectura de archivos, errores, que un GIF cortado no genere nivel, la insercion por tandas con conteo, reversion y avisos, y desde v0.2.3: barra de progreso unica (no retrocede, no marca 100 % antes de acabar, etapas "x de 8", sin tramos mudos largos), cancelar de verdad (durante la lectura y durante el motor, normal y MAX), registro en disco con memoria, nivel guardado y su lectura (rechaza archivos cortados), ajustes fijados a mano (no se baja calidad, se pide el numero de objetos, el reintento reutiliza la lectura), tanda adaptativa, continuar desde un objeto y marca de insercion |
+| `etapas` | Mide cuanto tarda cada etapa del motor con un GIF real; de ahi salen los pesos de la barra de progreso |
+| `progreso_real` | Sigue la barra con un archivo real y dice si retrocede y cual fue el mayor tramo sin que cambie el porcentaje |
 | `prueba_mp4` | El lector MP4 con un NDK imitado: formatos de color, recorte, fps variable, MP4 cortado |
 | `geode_falso` | Solo revisa tipos y sintaxis de la parte Geode contra cabeceras imitadas. No es compilar con el SDK real |
 | `bench` | Compara Ultra, MAX y un modelo de las reglas de Paimbnails contra el video original. Resultados en `tests/RESULTADOS.txt` |
 
 ## Lo que no esta probado
+
+- La causa del cierre del juego con muchos objetos (el editor se pausa, no deja entrar a jugar). No se pudo reproducir fuera del telefono. v0.2.3 inserta
+  por tandas que se adaptan a lo que tarda el editor, vigila la memoria libre y escribe cada tanda en `registro.log` antes de hacerla, para que si el juego se
+  cierra quede escrito en cual y con cuanta memoria. Eso reduce el riesgo y deja evidencia, pero no esta demostrado que lo evite.
+- Que el conteo `m_objects` del editor sirva para detectar una insercion a medias en `LevelEditorLayer` de 2.2091 (solo se usa para ofrecer continuar y para avisar).
+- El tiempo restante de MAX en la etapa "Ajustando al limite de objetos": es la que mas varia segun el video (de 20 % a 88 % del tiempo total en los GIF probados), asi que la cifra solo converge a medida que avanza.
 
 - Que `createObjectsFromString` devuelva dentro del juego un `CCArray*` con un elemento por objeto creado. El codigo lo cuenta y revierte la tanda
   si faltan, pero esa suposicion solo se confirma abriendo el editor.

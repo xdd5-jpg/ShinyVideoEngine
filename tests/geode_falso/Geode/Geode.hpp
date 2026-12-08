@@ -40,6 +40,8 @@ enum class Anchor { Center };
 class CCNode : public CCObject {
 public:
     static CCNode* create() { return new CCNode(); }
+    virtual bool init() { return true; }
+    CCNode* getChildByID(const std::string&) { return nullptr; }
     void addChild(CCNode*, int = 0) {}
     void addChildAtPosition(CCNode*, Anchor, CCPoint) {}
     void setID(const std::string&) {}
@@ -79,8 +81,9 @@ public:
     static CCMenuItemSpriteExtra* create(CCNode*, CCObject*, SEL_MenuHandler) { return new CCMenuItemSpriteExtra(); }
     void setEnabled(bool) {}
 };
-class CCArray : public CCObject {};
-class CCDirector { public: static CCDirector* get() { static CCDirector d; return &d; } CCSize getWinSize() { return {480.f, 320.f}; } };
+class CCArray : public CCObject { public: unsigned int count() const { return 0; } };
+class CCScene : public CCNode {};
+class CCDirector { public: static CCDirector* get() { static CCDirector d; return &d; } CCSize getWinSize() { return {480.f, 320.f}; } CCScene* getRunningScene() { static CCScene e; return &e; } };
 }  // namespace cocos2d
 
 class ButtonSprite : public cocos2d::CCNode {
@@ -91,6 +94,7 @@ public:
 class GameObject : public cocos2d::CCNode {};
 class LevelEditorLayer : public cocos2d::CCNode {
 public:
+    cocos2d::CCArray* m_objects = nullptr;
     cocos2d::CCArray* createObjectsFromString(const std::string&, bool, bool) { return nullptr; }
     void removeObject(GameObject*, bool) {}
 };
@@ -168,7 +172,7 @@ public:
     template <class T> T getSettingValue(const std::string&) { return T(); }
     asp::fs::Path getSaveDir() { return asp::fs::Path("."); }
 };
-enum class NotificationIcon { Success };
+enum class NotificationIcon { Success, Warning, Error };
 struct Notification {
     static Notification* create(ZStringView, NotificationIcon, float = 1.8f) { static Notification n; return &n; }
     void show() {}
