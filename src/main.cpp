@@ -736,12 +736,28 @@ static void borrarMarca(const std::string& ruta) {
     std::filesystem::remove(ruta, ec);
 }
 
-// pregunta que se le hace al usuario cuando los ajustes que fijo no caben en el limite de objetos
-static std::string textoMasObjetos(const sc::Resultado& r, long limite) {
+// advertencia segun cuantos objetos va a tener el nivel; vacia si no hace falta. Sirve para el aviso de "faltan objetos"
+// y para la insercion en el editor. No pone tope: avisa y deja decidir
+static std::string advertenciaObjetos(long total) {
+    if (total > 1000000)
+        return "ADVERTENCIA: es una cantidad extrema (mas de un millon de objetos). Es muy probable que el editor se ponga lento, que el juego se cierre o que no te deje jugar el nivel. Guarda tus niveles antes de seguir.";
+    if (total > 400000)
+        return "ADVERTENCIA: son muchisimos objetos. Lo mas probable es que el editor vaya muy lento y que el juego se cierre, sobre todo al insertarlos o al probar el nivel. Guarda tus niveles antes.";
+    if (total > 150000)
+        return "Ojo: con tantos objetos el juego puede ir lento o cerrarse en el telefono, sobre todo al insertarlos.";
+    return std::string();
+}
+
+// pregunta que se le hace al usuario cuando lo que pidio no cabe en el limite de objetos. `fijos` = los ajustes se fijaron a mano.
+// No hay tope: con "si" se usan los objetos extra que hacen falta, con "no" no se genera nada
+static std::string textoMasObjetos(const sc::Resultado& r, long limite, bool fijos = true) {
     const long falta = std::max(1L, r.necesarios - limite);
-    std::string s = "Con los ajustes que fijaste se necesitan " + std::to_string(falta) + " objetos mas (unos " + std::to_string(r.necesarios) + " en total; el limite actual es " + std::to_string(limite) + "). No se bajo la calidad por cuenta propia.";
-    if (r.necesarios > 150000) s += "\n\nOjo: con tantos objetos el juego puede ir lento o cerrarse en el telefono, sobre todo al insertarlos.";
-    s += "\n\nDeseas continuar con ese limite?";
+    std::string s = "Se necesitan " + std::to_string(falta) + " objetos mas (unos " + std::to_string(r.necesarios) + " en total; el limite actual es " + std::to_string(limite) + ").";
+    s += fijos ? " Es lo que piden los ajustes que fijaste; no se bajo la calidad por cuenta propia."
+               : " Con el limite actual habria que bajar la calidad mas de lo que permite el perfil.";
+    const std::string aviso = advertenciaObjetos(r.necesarios);
+    if (!aviso.empty()) s += "\n\n" + aviso;
+    s += "\n\nSi dices que si, se usan esos objetos extra. Si dices que no, no se genera nada.\n\nDeseas continuar?";
     return s;
 }
 
@@ -1372,12 +1388,6 @@ protected:
             }
             texto_->setString("");
             ponerFase(Fase::Inicio);
-            if (r.necesarios > 2000000) {
-                texto_->setString("Con esos ajustes se necesitan demasiados objetos. Baja la resolucion, los fps o los colores, o usa un tramo mas corto.");
-                descartarCola(*t);
-                g_trabajo.reset();
-                return;
-            }
             preguntarMasObjetos(t);
             return;
         }
@@ -1410,10 +1420,12 @@ protected:
         ponerFase(Fase::Listo);
     }
 
+    // sin tope: se dice cuantos objetos hacen falta, con la advertencia que corresponda, y se deja decidir
     void preguntarMasObjetos(std::shared_ptr<Trabajo> t) {
         const long nuevo = ((t->res.necesarios + 999) / 1000) * 1000;
+        const long falta = std::max(1L, t->res.necesarios - t->aj.presupuesto);
         diario::escribir("faltan objetos: necesarios " + std::to_string(t->res.necesarios) + ", limite " + std::to_string(t->aj.presupuesto));
-        createQuickPopup("Faltan objetos", textoMasObjetos(t->res, t->aj.presupuesto), "No", "Continuar",
+        createQuickPopup(("Se necesitan " + std::to_string(falta) + " objetos mas").c_str(), textoMasObjetos(t->res, t->aj.presupuesto, t->aj.fijarManual), "No", "Si",
                          [this, t, nuevo](FLAlertLayer*, bool seguir) {
                              if (!seguir) {
                                  descartarCola(*t);
@@ -1421,6 +1433,7 @@ protected:
                                  texto_->setString("No se genero nada. Puedes subir el limite a mano, o bajar la resolucion, los fps o los colores.");
                                  return;
                              }
+                             diario::escribir("el usuario acepto usar el limite de " + std::to_string(nuevo) + " objetos");
                              lanzar(false, t, nuevo);
                          });
     }
@@ -1491,8 +1504,8 @@ protected:
             return;
         }
         std::string msg = "Se van a agregar " + std::to_string(totalIns_) + " objetos al nivel que tienes abierto. Guarda una copia antes: puedes cancelar mientras se insertan, pero no hay deshacer despues.";
-        if (antes >= 0 && antes + totalIns_ > 150000)
-            msg += "\n\nOjo: el nivel quedaria con mas de 150000 objetos. En el telefono puede ir muy lento o cerrarse el juego. Se va avisando si la memoria baja y puedes parar cuando quieras.";
+        const std::string aviso = advertenciaObjetos((antes > 0 ? antes : 0) + totalIns_);
+        if (!aviso.empty()) msg += "\n\nEl nivel quedaria con " + std::to_string((antes > 0 ? antes : 0) + totalIns_) + " objetos. " + aviso + " Se va avisando si la memoria baja y puedes parar cuando quieras.";
         createQuickPopup("Insertar en el editor", msg, "Cancelar", "Insertar",
                          [this](FLAlertLayer*, bool aceptar) { if (aceptar) empezarInsertar(0); });
     }

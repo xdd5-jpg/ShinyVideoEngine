@@ -34,12 +34,34 @@ prueba se imprime como OMITIDA y no cuenta como pasada. El workflow baja dos de 
 | Programa | Cubre |
 |---|---|
 | `selftest` | Decodificador GIF (multicuadro, cortado en varios puntos, danado, descriptor enorme, uno de 576 cuadros y 47 MB, reales), motor en los cuatro perfiles y MAX, validador, fps variables, checkpoints y reanudacion, estimacion de MAX |
-| `prueba_main` | La logica de `main.cpp` sin Geode: lectura de archivos, errores, que un GIF cortado no genere nivel, la insercion por tandas con conteo, reversion y avisos, y desde v0.2.3: barra de progreso unica (no retrocede, no marca 100 % antes de acabar, etapas "x de 8", sin tramos mudos largos), cancelar de verdad (durante la lectura y durante el motor, normal y MAX), registro en disco con memoria, nivel guardado y su lectura (rechaza archivos cortados), ajustes fijados a mano (no se baja calidad, se pide el numero de objetos, el reintento reutiliza la lectura), tanda adaptativa, continuar desde un objeto y marca de insercion |
+| `prueba_main` | La logica de `main.cpp` sin Geode: lectura de archivos, errores, que un GIF cortado no genere nivel, la insercion por tandas con conteo, reversion y avisos, y desde v0.2.3: barra de progreso unica (no retrocede, no marca 100 % antes de acabar, etapas "x de 8", sin tramos mudos largos), cancelar de verdad (durante la lectura y durante el motor, normal y MAX), registro en disco con memoria, nivel guardado y su lectura (rechaza archivos cortados), ajustes fijados a mano (no se baja calidad, se pide el numero de objetos, el reintento reutiliza la lectura), tanda adaptativa, continuar desde un objeto y marca de insercion, y desde v0.2.4 el aviso por cantidad de objetos y que las aceleraciones del motor den exactamente lo mismo que el recorrido completo (paleta con cotas, vecino mas cercano ordenado por L, conversion a Oklab con memoria) |
 | `etapas` | Mide cuanto tarda cada etapa del motor con un GIF real; de ahi salen los pesos de la barra de progreso |
 | `progreso_real` | Sigue la barra con un archivo real y dice si retrocede y cual fue el mayor tramo sin que cambie el porcentaje |
 | `prueba_mp4` | El lector MP4 con un NDK imitado: formatos de color, recorte, fps variable, MP4 cortado |
 | `geode_falso` | Solo revisa tipos y sintaxis de la parte Geode contra cabeceras imitadas. No es compilar con el SDK real |
 | `bench` | Compara Ultra, MAX y un modelo de las reglas de Paimbnails contra el video original. Resultados en `tests/RESULTADOS.txt` |
+
+## Aceleraciones de v0.2.4
+
+Tres cambios en el motor para que tarde menos sin tocar el resultado: el k-means de la paleta usa cotas (Hamerly) en lugar de comparar cada punto con
+todos los centros, la busqueda del color de paleta mas cercano por celda recorre los colores ordenados por L y se corta en cuanto la diferencia de L
+ya no puede ganar, y la evaluacion convierte a Oklab con una memoria por color. Las tres devuelven los mismos valores que antes (en empates, el indice menor).
+
+Como se comprobo: se calculo el hash del nivel generado con el motor de v0.2.3 y con el nuevo, y son iguales en los 70 casos probados
+(60 escenas sinteticas x 4 perfiles + MAX, y 10 corridas con GIF reales en MAX y perfiles Baja a Ultra con distintos limites). Ademas `prueba_main`
+compara cada aceleracion con el recorrido completo sobre datos aleatorios, incluidos colores repetidos que provocan empates.
+
+Tiempos medidos aqui, en un solo nucleo de Linux (no en el telefono; en el S25 FE sera otro numero, pero la proporcion deberia parecerse):
+
+| Caso | v0.2.3 | v0.2.4 |
+|---|---|---|
+| `demo.gif` MAX, 150000 objetos | 42 s | 12 s |
+| `demo.gif` MAX, 40000 objetos | 61 s | 19 s |
+| `incrementalConstraints.gif` MAX, 120000 objetos | 75 s | 22 s |
+| `demo.gif` Ultra, 150000 objetos | 7.4 s | 2.7 s |
+
+No cambia la cantidad de objetos: antes se midio que el motor ya esta cerca del minimo para ese aspecto (unir rectangulos sin perdida no encuentra casos,
+la compactacion de MAX ahorra entre 0 y 3 %, omitir claves por defecto ahorra 0.6 % de bytes), asi que no se toco nada que se note.
 
 ## Lo que no esta probado
 
@@ -47,7 +69,7 @@ prueba se imprime como OMITIDA y no cuenta como pasada. El workflow baja dos de 
   por tandas que se adaptan a lo que tarda el editor, vigila la memoria libre y escribe cada tanda en `registro.log` antes de hacerla, para que si el juego se
   cierra quede escrito en cual y con cuanta memoria. Eso reduce el riesgo y deja evidencia, pero no esta demostrado que lo evite.
 - Que el conteo `m_objects` del editor sirva para detectar una insercion a medias en `LevelEditorLayer` de 2.2091 (solo se usa para ofrecer continuar y para avisar).
-- El tiempo restante de MAX en la etapa "Ajustando al limite de objetos": es la que mas varia segun el video (de 20 % a 88 % del tiempo total en los GIF probados), asi que la cifra solo converge a medida que avanza.
+- El tiempo restante de MAX en la etapa "Ajustando al limite de objetos": es la que mas varia segun el video (de 20 % a 88 % del tiempo total en los GIF probados antes de v0.2.4; con las aceleraciones de v0.2.4 salio entre 30 % y 52 % en los dos GIF medidos), asi que la cifra solo converge a medida que avanza.
 
 - Que `createObjectsFromString` devuelva dentro del juego un `CCArray*` con un elemento por objeto creado. El codigo lo cuenta y revierte la tanda
   si faltan, pero esa suposicion solo se confirma abriendo el editor.

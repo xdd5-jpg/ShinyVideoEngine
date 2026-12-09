@@ -191,6 +191,101 @@ struct Paleta {
     }
 };
 
+// vecino mas cercano de la paleta con los colores ordenados por L: desde la posicion de L se avanza hacia los dos lados y se
+// corta cuando la diferencia de L sola ya pasa la mejor distancia (dist2 nunca es menor que su termino de L). El resultado es el
+// de recorrer todos: la misma dist2 y, en empate, el indice menor
+struct BuscaCercano {
+    std::vector<float> L, a, b;
+    std::vector<int> idx;
+    explicit BuscaCercano(const Paleta& p) {
+        const int n = p.n();
+        std::vector<int> o;
+        for (int i = 0; i < n; i++) o.push_back(i);
+        std::sort(o.begin(), o.end(), [&](int x, int y) { return p.lab[size_t(x)].L < p.lab[size_t(y)].L || (p.lab[size_t(x)].L == p.lab[size_t(y)].L && x < y); });
+        for (int i : o) { L.push_back(p.lab[size_t(i)].L); a.push_back(p.lab[size_t(i)].a); b.push_back(p.lab[size_t(i)].b); idx.push_back(i); }
+    }
+    int buscar(const Lab& c, float* d2 = nullptr) const {
+        const int n = int(L.size());
+        int hi = int(std::lower_bound(L.begin(), L.end(), c.L) - L.begin()), lo = hi - 1;
+        int mejor = 0; float md = 1e9f;
+        while (lo >= 0 || hi < n) {
+            const float dlo = lo >= 0 ? c.L - L[size_t(lo)] : 1e9f, dhi = hi < n ? c.L - L[size_t(hi)] : 1e9f;
+            const bool izq = lo >= 0 && (hi >= n || dlo * dlo <= dhi * dhi);
+            const int k = izq ? lo-- : hi++;
+            const float dl = izq ? dlo : dhi;
+            if (dl * dl > md) break;
+            const float d = dist2(c, Lab{L[size_t(k)], a[size_t(k)], b[size_t(k)]});
+            if (d < md || (d == md && idx[size_t(k)] < mejor)) { md = d; mejor = idx[size_t(k)]; }
+        }
+        if (d2) *d2 = md;
+        return mejor;
+    }
+};
+
+// Lloyd con cotas de Hamerly: cada punto recuerda a que centro pertenecia y cuanto puede haberse alejado de el, asi que solo
+// se miran los demas centros cuando el movimiento de los centros lo permite. La asignacion es la misma que recorriendo todos
+// (el primer centro mas cercano, con los mismos float): la cota lleva un margen muy por encima del error de redondeo y,
+// si no alcanza para descartar, el punto se recorre completo como antes
+inline void asignarKMeans(const std::vector<Lab>& pts, const std::vector<float>& w, std::vector<Lab>& c, int vueltas) {
+    const int n = int(pts.size()), k = int(c.size());
+    const float margen = 3e-5f;
+    std::vector<int> asg(n, 0);
+    std::vector<float> sup(n, 0.f), inf(n, 0.f), mitad(k, 0.f), mov(k, 0.f);
+    for (int it = 0; it < vueltas; it++) {
+        const bool primera = it == 0;
+        if (!primera) {
+            for (int j = 0; j < k; j++) {
+                float m = 1e9f;
+                for (int q = 0; q < k; q++) if (q != j) m = std::min(m, dist2(c[j], c[q]));
+                mitad[j] = k > 1 ? 0.5f * std::sqrt(m) : 1e9f;
+            }
+        }
+        float mov1 = 0, mov2 = 0; int arg1 = -1;
+        if (!primera)
+            for (int j = 0; j < k; j++) {
+                if (mov[j] > mov1) { mov2 = mov1; mov1 = mov[j]; arg1 = j; }
+                else if (mov[j] > mov2) mov2 = mov[j];
+            }
+        std::vector<double> sL(k, 0), sa(k, 0), sb(k, 0), sw(k, 0);
+        for (int i = 0; i < n; i++) {
+            int m = asg[i];
+            bool completo = primera;
+            if (!primera) {
+                sup[i] += mov[m];
+                inf[i] -= (m == arg1) ? mov2 : mov1;
+                const float tope = std::max(inf[i], mitad[m]);
+                if (sup[i] + margen >= tope) {
+                    sup[i] = std::sqrt(dist2(pts[i], c[m]));
+                    completo = sup[i] + margen >= tope;
+                }
+            }
+            if (completo) {
+                float md = 1e9f, md2 = 1e9f; m = 0;
+                for (int j = 0; j < k; j++) {
+                    float d = dist2(pts[i], c[j]);
+                    if (d < md) { md2 = md; md = d; m = j; }
+                    else if (d < md2) md2 = d;
+                }
+                sup[i] = std::sqrt(md);
+                inf[i] = std::sqrt(md2);
+                asg[i] = m;
+            }
+            sL[m] += double(pts[i].L) * w[i]; sa[m] += double(pts[i].a) * w[i]; sb[m] += double(pts[i].b) * w[i]; sw[m] += w[i];
+        }
+        float mayor = 0;
+        for (int j = 0; j < k; j++) {
+            mov[j] = 0;
+            if (sw[j] <= 0) continue;
+            Lab nuevo{float(sL[j] / sw[j]), float(sa[j] / sw[j]), float(sb[j] / sw[j])};
+            const float d2 = dist2(nuevo, c[j]);
+            mayor = std::max(mayor, d2);
+            mov[j] = std::sqrt(d2);
+            c[j] = nuevo;
+        }
+        if (mayor < 1e-8f) break;
+    }
+}
+
 // k-means en Oklab con semillas tipo k-means++ (semilla fija: el resultado es reproducible)
 inline Paleta armarPaleta(const std::vector<Lab>& ptsIn, const std::vector<float>& wIn, int k, u64 semilla = 7) {
     Paleta out;
@@ -221,24 +316,7 @@ inline Paleta armarPaleta(const std::vector<Lab>& ptsIn, const std::vector<float
         c.push_back(pts[p]);
     }
     k = int(c.size());
-    std::vector<int> asg(n, 0);
-    for (int it = 0; it < 14; it++) {
-        std::vector<double> sL(k, 0), sa(k, 0), sb(k, 0), sw(k, 0);
-        for (int i = 0; i < n; i++) {
-            int m = 0; float md = 1e9f;
-            for (int j = 0; j < k; j++) { float d = dist2(pts[i], c[j]); if (d < md) { md = d; m = j; } }
-            asg[i] = m;
-            sL[m] += double(pts[i].L) * w[i]; sa[m] += double(pts[i].a) * w[i]; sb[m] += double(pts[i].b) * w[i]; sw[m] += w[i];
-        }
-        float mov = 0;
-        for (int j = 0; j < k; j++) {
-            if (sw[j] <= 0) continue;
-            Lab nuevo{float(sL[j] / sw[j]), float(sa[j] / sw[j]), float(sb[j] / sw[j])};
-            mov = std::max(mov, dist2(nuevo, c[j]));
-            c[j] = nuevo;
-        }
-        if (mov < 1e-8f) break;
-    }
+    asignarKMeans(pts, w, c, 14);
     // a 8 bits, y el lab se recalcula del rgb: lo que se ve es exactamente lo que se mide
     for (int j = 0; j < k; j++) {
         Rgb q = deLab(c[j]);
@@ -1055,8 +1133,9 @@ private:
     void buscarMejor(bool todo) {
         (void)todo;
         mejor_.assign(N_, 0); mejorD2_.assign(N_, 0);
+        const BuscaCercano bc(pal_);
         for (size_t i = 0; i < N_; i++) {
-            float d2; int m = pal_.masCercano(cur_.lab[i], &d2);
+            float d2; int m = bc.buscar(cur_.lab[i], &d2);
             mejor_[i] = u8(m); mejorD2_[i] = d2;
         }
     }
@@ -1064,9 +1143,10 @@ private:
     // reutiliza lo ya calculado para las celdas cuyo color no cambio respecto al cuadro anterior
     void buscarMejorIncremental() {
         if (mejor_.size() != N_ || prev_.rgb.size() != N_ * 3) { buscarMejor(true); return; }
+        const BuscaCercano bc(pal_);
         for (size_t i = 0; i < N_; i++) {
             if (std::memcmp(&cur_.rgb[i * 3], &prev_.rgb[i * 3], 3) == 0) continue;
-            float d2; int m = pal_.masCercano(cur_.lab[i], &d2);
+            float d2; int m = bc.buscar(cur_.lab[i], &d2);
             mejor_[i] = u8(m); mejorD2_[i] = d2;
         }
     }
@@ -1680,6 +1760,18 @@ struct Evaluacion {
     long actualizaciones = 0;
 };
 
+// aLab con memoria de 4096 entradas (por color): devuelve exactamente lo mismo, solo que sin repetir las raices cubicas
+struct MemoLab {
+    std::vector<u32> clave = std::vector<u32>(4096, 0xFFFFFFFFu);
+    std::vector<Lab> valor = std::vector<Lab>(4096);
+    const Lab& de(u8 r, u8 g, u8 b) {
+        const u32 k = (u32(r) << 16) | (u32(g) << 8) | u32(b);
+        const size_t h = size_t((k * 2654435761u) >> 20);
+        if (clave[h] != k) { clave[h] = k; valor[h] = aLab(r, g, b); }
+        return valor[h];
+    }
+};
+
 using FuenteRec = std::function<void(i64 us, std::vector<u8>& rgb)>;
 
 // compara lo que reproduce el nivel con los cuadros de la cola. Si hay demasiados cuadros evalua
@@ -1721,9 +1813,11 @@ inline Evaluacion evaluar(const Cola& c, const FuenteRec& rec, int hilos, int ma
         paraleloFor(int(cnt), hilos, [&](int j) {
             const size_t k = k0 + size_t(j);
             LS[j].resize(N); LR[j].resize(N);
+            // un cuadro repite muchisimo los mismos colores y aLab (tres raices cubicas) era lo mas caro de toda la evaluacion
+            MemoLab memoS, memoR;
             for (size_t i = 0; i < N; i++) {
-                LS[j][i] = aLab(S[j][i * 3], S[j][i * 3 + 1], S[j][i * 3 + 2]);
-                LR[j][i] = aLab(R[j][i * 3], R[j][i * 3 + 1], R[j][i * 3 + 2]);
+                LS[j][i] = memoS.de(S[j][i * 3], S[j][i * 3 + 1], S[j][i * 3 + 2]);
+                LR[j][i] = memoR.de(R[j][i * 3], R[j][i * 3 + 1], R[j][i * 3 + 2]);
             }
             lumaDe(S[j].data(), N, YS[j]); lumaDe(R[j].data(), N, YR[j]);
             MuestraFrame& m = ev.m[k];
@@ -1760,8 +1854,8 @@ inline Evaluacion evaluar(const Cola& c, const FuenteRec& rec, int hilos, int ma
                         int x2 = x + (dir == 0), y2 = y + (dir == 1);
                         if (x2 >= W || y2 >= H) continue;
                         size_t i = size_t(y) * W + x, jj = size_t(y2) * W + x2;
-                        float ds2 = dist(LS[j][i], LS[j][jj]), dr = dist(LR[j][i], LR[j][jj]);
-                        if (ds2 < 0.012f) { lisos++; if (dr > 0.03f && dr > 3 * ds2) falsos++; }
+                        const float ds2 = dist(LS[j][i], LS[j][jj]);
+                        if (ds2 < 0.012f) { lisos++; const float dr = dist(LR[j][i], LR[j][jj]); if (dr > 0.03f && dr > 3 * ds2) falsos++; }
                     }
                 }
             m.bandas = lisos ? float(double(falsos) / lisos) : 0.f;
@@ -2215,7 +2309,7 @@ public:
 
     Resultado correr() {
         reloj_.reiniciar();
-        presPasadas_ = 0; gMax_ = 0;
+        presPasadas_ = 0; gMax_ = 0; estInicial_ = -1;
         const double cpu0 = cpuSeg();
         Resultado& r = r_;
         r.ajustes = a_;
@@ -2248,10 +2342,15 @@ public:
         r.p = p_;
         if (!cabe) {
             r.cabe = false;
-            char b[360];
-            if (r.necesarios > 0)
+            char b[420];
+            // sin ajustes fijados tampoco se obliga a bajar la calidad: se dice cuantos objetos hacen falta para mantener la del perfil
+            if (r.necesarios == 0 && estInicial_ > 0) marcarNecesarios(estInicial_, 0.90);
+            if (r.necesarios > 0 && a_.fijarManual)
                 std::snprintf(b, sizeof b, "con los ajustes que fijaste se necesitan unos %ld objetos y el limite es %ld (faltan %ld). No se redujo nada por cuenta propia",
-                              r.necesarios, a_.presupuesto, r.necesarios - a_.presupuesto);
+                              r.necesarios, a_.presupuesto, std::max(1L, r.necesarios - a_.presupuesto));
+            else if (r.necesarios > 0)
+                std::snprintf(b, sizeof b, "no cabe en %ld objetos ni con el recorte maximo permitido del perfil (estimado %ld). Para mantener la calidad del perfil harian falta unos %ld objetos (faltan %ld)",
+                              a_.presupuesto, r.estimado, r.necesarios, std::max(1L, r.necesarios - a_.presupuesto));
             else
                 std::snprintf(b, sizeof b, "no cabe en %ld objetos ni con el recorte maximo permitido del perfil (estimado %ld). Opciones: perfil mas bajo, limite mayor, o un video mas corto",
                               a_.presupuesto, r.estimado);
@@ -2420,6 +2519,7 @@ private:
         return t;
     }
     int presPasadas_ = 0;   // estimaciones completas ya hechas en la etapa de presupuesto
+    long estInicial_ = -1;  // objetos estimados con la calidad que se pidio, sin recortes
     double gMax_ = 0;       // la barra nunca retrocede
 
     // no se sabe de antemano cuantas pruebas hacen falta para ajustar el limite: la barra avanza con cada una y se acerca a
@@ -2627,7 +2727,15 @@ private:
     }
 
     // cuantos objetos hara falta con estos parametros. si el video es corto se planea entero y queda en cache
+    // la primera estimacion es la de lo que pidio el usuario, antes de recortar nada: de ahi sale cuantos objetos hacen falta
+    // para conservar esa calidad cuando no cabe en el limite
     long estimarObjetos(const Param& p) {
+        const long e = estimarObjetosReal(p);
+        if (e > 0 && estInicial_ < 0) estInicial_ = e;
+        return e;
+    }
+
+    long estimarObjetosReal(const Param& p) {
         const int n = int(sel_.size());
         cacheValida_ = false;
         // MAX estima con sondas desde los 480 cuadros: planear entero en cada prueba costaria demasiado. Antes eran 240,

@@ -382,6 +382,26 @@ static void t_ajustes_fijos() {
         correrYEsperar(t);
         chequear(!t->falla && (t->res.ok || t->res.necesarios == 0), "sin ajustes fijados el motor sigue adaptando por su cuenta", t->res.ok ? "entro" : t->res.error);
     }
+    {   // sin ajustes fijados y sin que quepa: tambien se pregunta, y con "si" se mantiene la calidad del perfil sin recortes
+        auto t = preparar(ruta);
+        t->aj.perfil = sc::Perfil::Ultra; t->aj.presupuesto = 500;
+        correrYEsperar(t);
+        const long nec = t->res.necesarios;
+        chequear(!t->falla && !t->res.ok && nec > 500 && contiene(t->res.error, "faltan"), "modo automatico que no cabe: dice cuantos objetos hacen falta en vez de solo fallar", num(double(nec)) + " necesarios, " + t->res.error);
+        auto u = preparar(ruta);
+        u->aj.perfil = sc::Perfil::Ultra; u->aj.presupuesto = ((nec + 999) / 1000) * 1000;
+        u->colaPrevia = std::move(t->cola); u->infPrevia = t->inf; u->previaEnDisco = t->colaEnDiscoUsada;
+        correrYEsperar(u);
+        bool recorto = false;
+        for (auto& d : u->res.decisiones) if (contiene(d.texto, "se baja")) recorto = true;
+        chequear(u->res.ok && !recorto, "con ese limite entra sin recortar nada de lo que pidio el perfil", num(double(u->res.objetos + u->res.disparadores)) + " de " + num(double(u->aj.presupuesto)));
+    }
+    {   // no hay tope: un limite enorme se acepta tal cual
+        auto t = preparar(ruta);
+        t->aj.ladoLargo = 96; t->aj.fijarManual = true; t->aj.presupuesto = 5000000;
+        correrYEsperar(t);
+        chequear(t->res.ok && t->res.p.gw == 96, "un limite de 5 millones de objetos no se recorta ni se rechaza", t->res.error);
+    }
     {   // MAX con ajustes fijados
         auto t = preparar(ruta, true);
         t->aj.ladoLargo = 96; t->aj.fijarManual = true; t->aj.presupuesto = 2000;
@@ -454,10 +474,137 @@ static void t_insercion_adaptativa() {
     {   // aviso de objetos de mas
         sc::Resultado r; r.necesarios = 200000;
         const std::string q = textoMasObjetos(r, 80000);
-        chequear(contiene(q, "120000 objetos mas") && contiene(q, "Ojo"), "con muchos objetos la pregunta avisa del riesgo en el telefono");
+        chequear(contiene(q, "120000 objetos mas") && contiene(q, "Ojo") && !contiene(q, "ADVERTENCIA"), "con muchos objetos la pregunta avisa del riesgo en el telefono");
+        chequear(contiene(q, "Si dices que si, se usan esos objetos extra") && contiene(q, "Si dices que no, no se genera nada"), "explica que pasa con si y con no");
+        r.necesarios = 500000;
+        chequear(contiene(textoMasObjetos(r, 80000), "ADVERTENCIA") && contiene(textoMasObjetos(r, 80000), "muchisimos"), "con medio millon la advertencia es fuerte");
+        r.necesarios = 3000000;
+        const std::string e = textoMasObjetos(r, 80000, false);
+        chequear(contiene(e, "extrema") && contiene(e, "2920000 objetos mas") && contiene(e, "bajar la calidad mas de lo que permite el perfil"), "sin tope: 3 millones se pregunta igual, con la advertencia extrema y sin decir que se fijo nada");
+        chequear(advertenciaObjetos(80000).empty() && advertenciaObjetos(150000).empty() && !advertenciaObjetos(150001).empty(), "la advertencia empieza pasados los 150000 objetos");
+        r.necesarios = 200000;
         r.necesarios = 90000;
         chequear(!contiene(textoMasObjetos(r, 80000), "Ojo"), "con pocos no mete miedo");
     }
+}
+
+// Las aceleraciones del motor no pueden cambiar ni un valor: cada una se compara con el recorrido completo de antes
+static std::vector<sc::Lab> puntosPrueba(sc::Rng& g, int n, int grupos, float dispersion) {
+    std::vector<sc::Lab> centros, out;
+    for (int j = 0; j < grupos; j++) centros.push_back({float(g.unit()), float(g.unit() - 0.5) * 0.5f, float(g.unit() - 0.5) * 0.5f});
+    for (int i = 0; i < n; i++) {
+        const sc::Lab& m = centros[size_t(g.unit() * grupos) % size_t(grupos)];
+        out.push_back({m.L + float(g.unit() - 0.5) * dispersion, m.a + float(g.unit() - 0.5) * dispersion, m.b + float(g.unit() - 0.5) * dispersion});
+    }
+    return out;
+}
+
+// k-means tal como era antes de las cotas: cada punto contra todos los centros en cada vuelta
+static sc::Paleta paletaCompleta(const std::vector<sc::Lab>& ptsIn, const std::vector<float>& wIn, int k, sc::u64 semilla) {
+    using namespace sc;
+    std::vector<Lab> pts; std::vector<float> w;
+    const size_t paso = std::max<size_t>(1, ptsIn.size() / 40000);
+    for (size_t i = 0; i < ptsIn.size(); i += paso) { pts.push_back(ptsIn[i]); w.push_back(wIn[i]); }
+    const int n = int(pts.size());
+    k = std::max(1, std::min(k, n));
+    Rng rng(semilla);
+    std::vector<Lab> c;
+    std::vector<float> dmin(size_t(n), 1e9f);
+    {
+        double tot = 0; for (float x : w) tot += x;
+        double r = rng.unit() * tot, acc = 0; int p = 0;
+        for (int i = 0; i < n; i++) { acc += w[size_t(i)]; if (acc >= r) { p = i; break; } }
+        c.push_back(pts[size_t(p)]);
+    }
+    while (int(c.size()) < k) {
+        double tot = 0;
+        for (int i = 0; i < n; i++) {
+            dmin[size_t(i)] = std::min(dmin[size_t(i)], dist2(pts[size_t(i)], c.back()));
+            tot += double(dmin[size_t(i)]) * w[size_t(i)];
+        }
+        if (tot <= 1e-12) break;
+        double r = rng.unit() * tot, acc = 0; int p = n - 1;
+        for (int i = 0; i < n; i++) { acc += double(dmin[size_t(i)]) * w[size_t(i)]; if (acc >= r) { p = i; break; } }
+        c.push_back(pts[size_t(p)]);
+    }
+    k = int(c.size());
+    for (int it = 0; it < 14; it++) {
+        std::vector<double> sL(size_t(k), 0), sa(size_t(k), 0), sb(size_t(k), 0), sw(size_t(k), 0);
+        for (int i = 0; i < n; i++) {
+            int m = 0; float md = 1e9f;
+            for (int j = 0; j < k; j++) { float d = dist2(pts[size_t(i)], c[size_t(j)]); if (d < md) { md = d; m = j; } }
+            const Lab& q = pts[size_t(i)]; const double wi = w[size_t(i)];
+            sL[size_t(m)] += double(q.L) * wi; sa[size_t(m)] += double(q.a) * wi; sb[size_t(m)] += double(q.b) * wi; sw[size_t(m)] += wi;
+        }
+        float mov = 0;
+        for (int j = 0; j < k; j++) {
+            if (sw[size_t(j)] <= 0) continue;
+            Lab nuevo{float(sL[size_t(j)] / sw[size_t(j)]), float(sa[size_t(j)] / sw[size_t(j)]), float(sb[size_t(j)] / sw[size_t(j)])};
+            mov = std::max(mov, dist2(nuevo, c[size_t(j)]));
+            c[size_t(j)] = nuevo;
+        }
+        if (mov < 1e-8f) break;
+    }
+    Paleta out;
+    for (int j = 0; j < k; j++) {
+        Rgb q = deLab(c[size_t(j)]);
+        bool dup = false;
+        for (auto& e : out.rgb) if (e == q) { dup = true; break; }
+        if (dup) continue;
+        out.rgb.push_back(q);
+        out.lab.push_back(aLab(q[0], q[1], q[2]));
+    }
+    return out;
+}
+
+static void t_aceleraciones_exactas() {
+    std::printf("\n== aceleraciones: misma salida que el recorrido completo ==\n");
+    sc::Rng g(2024);
+
+    int distintas = 0, casos = 0;
+    for (int n : {3, 400, 30000, 90000})
+        for (int k : {1, 4, 24, 96, 192})
+            for (int forma = 0; forma < 3; forma++) {
+                std::vector<sc::Lab> pts = puntosPrueba(g, n, forma == 2 ? 3 : 40, forma == 1 ? 0.0005f : 0.04f);
+                std::vector<float> w;
+                for (size_t i = 0; i < pts.size(); i++) w.push_back(float(0.2 + g.unit()));
+                const sc::Paleta a = paletaCompleta(pts, w, k, 7), b = sc::armarPaleta(pts, w, k, 7);
+                casos++;
+                if (a.rgb != b.rgb) distintas++;
+            }
+    chequear(distintas == 0, "paleta con cotas = paleta recorriendo todos los centros", num(casos) + " casos, " + num(distintas) + " distintos");
+
+    // vecino mas cercano: colores repetidos en la paleta para que haya empates de verdad
+    long busquedas = 0, malas = 0;
+    for (int ronda = 0; ronda < 60; ronda++) {
+        sc::Paleta p;
+        const int k = 1 + int(g.unit() * (ronda % 3 == 0 ? 6 : 192));
+        for (int j = 0; j < k; j++) {
+            sc::Rgb q{sc::u8(g.unit() * 256), sc::u8(g.unit() * 256), sc::u8(g.unit() * 256)};
+            if (ronda % 4 == 0 && j > 0 && g.unit() < 0.3) q = p.rgb[size_t(g.unit() * j)];
+            p.rgb.push_back(q);
+            p.lab.push_back(sc::aLab(q[0], q[1], q[2]));
+        }
+        const sc::BuscaCercano bc(p);
+        for (int i = 0; i < 3000; i++) {
+            const sc::Lab c = i % 3 == 0 ? p.lab[size_t(g.unit() * k)] : sc::aLab(sc::u8(g.unit() * 256), sc::u8(g.unit() * 256), sc::u8(g.unit() * 256));
+            float d1, d2;
+            const int m1 = p.masCercano(c, &d1), m2 = bc.buscar(c, &d2);
+            busquedas++;
+            if (m1 != m2 || d1 != d2) malas++;
+        }
+    }
+    chequear(malas == 0, "vecino mas cercano ordenado por L = recorrido completo", num(double(busquedas)) + " busquedas, " + num(double(malas)) + " distintas");
+
+    long colores = 0, malos = 0;
+    sc::MemoLab memo;
+    for (int i = 0; i < 200000; i++) {
+        const sc::u8 r = sc::u8(g.unit() * (i % 2 ? 256 : 6)), gg = sc::u8(g.unit() * 256), b = sc::u8(g.unit() * 256);
+        const sc::Lab m = memo.de(r, gg, b), d = sc::aLab(r, gg, b);
+        colores++;
+        if (m.L != d.L || m.a != d.a || m.b != d.b) malos++;
+    }
+    chequear(malos == 0, "conversion a Oklab con memoria = aLab", num(double(colores)) + " colores, " + num(double(malos)) + " distintos");
 }
 
 int main() {
@@ -470,6 +617,7 @@ int main() {
     t_cancelar();
     t_ajustes_fijos();
     t_insercion_adaptativa();
+    t_aceleraciones_exactas();
     std::error_code ec;
     fs::remove_all(carpeta, ec);
     std::printf("\nresumen: %d ok, %d fallas\n", bien, mal);
