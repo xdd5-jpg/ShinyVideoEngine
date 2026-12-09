@@ -736,6 +736,40 @@ static void borrarMarca(const std::string& ruta) {
     std::filesystem::remove(ruta, ec);
 }
 
+// cada cuanto se guarda el nivel del editor mientras se inserta. Se respeta lo pedido, salvo que guardar tarde tanto que se coma
+// el tiempo de insertar: el intervalo nunca baja del doble de lo que tardo el ultimo guardado (guardar queda en un tercio como mucho)
+struct RitmoGuardado {
+    double cadaSeg = 1.0;     // 0 = no guardar
+    double ultimoSeg = 0;     // lo que tardo el ultimo guardado
+    double intervalo() const { return std::max(cadaSeg, 2.0 * ultimoSeg); }
+    bool toca(double desdeElUltimoSeg) const { return cadaSeg > 0 && desdeElUltimoSeg >= intervalo(); }
+};
+
+// donde seguir una insercion que se corto: se mira lo que de verdad tiene el nivel abierto (la marca solo dice lo que se anoto
+// despues del ultimo guardado y puede ir un guardado por detras si el juego se cerro justo en medio)
+struct Reanudacion {
+    bool continuar = false;   // hay una insercion a medias y se puede seguir
+    bool completo = false;    // el nivel ya trae todos los objetos
+    long desde = 0;           // cuantos objetos del principio ya estan
+    std::string aviso;
+};
+
+static Reanudacion posicionReanudacion(bool hayMarca, const MarcaInsercion& m, long enEditor, long total) {
+    Reanudacion r;
+    if (!hayMarca || enEditor < 0 || m.base < 0 || m.esperados != total || total <= 0) return r;
+    const long presentes = enEditor - m.base;
+    if (presentes <= 0) {
+        if (m.hechos > 0) r.aviso = "La marca decia " + std::to_string(m.hechos) + " objetos y el nivel no tiene ninguno de ellos; se empieza de cero.";
+        return r;
+    }
+    if (presentes >= total) { r.completo = true; r.desde = total; return r; }
+    r.continuar = true;
+    r.desde = presentes;
+    if (presentes != m.hechos)
+        r.aviso = "La marca anotaba " + std::to_string(m.hechos) + " y el nivel tiene " + std::to_string(presentes) + "; se sigue desde los " + std::to_string(presentes) + " que de verdad estan.";
+    return r;
+}
+
 // advertencia segun cuantos objetos va a tener el nivel; vacia si no hace falta. Sirve para el aviso de "faltan objetos"
 // y para la insercion en el editor. No pone tope: avisa y deja decidir
 static std::string advertenciaObjetos(long total) {
@@ -995,7 +1029,7 @@ protected:
     Fase fase_ = Fase::Inicio;
     std::filesystem::path ruta_;
     bool soloEstimar_ = false, cancelando_ = false, hayActivo_ = false, hayGuardado_ = false;
-    sc::Cronometro relojCancel_, relojMarca_;
+    sc::Cronometro relojCancel_, relojGuardado_;
 
     // opciones elegidas
     int perfil_ = 1, fpsI_ = 0, ladoI_ = 0, limI_ = 2, colI_ = 0, durI_ = 0;
@@ -1016,6 +1050,7 @@ protected:
     CCMenuItemSpriteExtra *bElegir_ = nullptr, *bPerfil_ = nullptr, *bMax_ = nullptr, *bFps_ = nullptr, *bLado_ = nullptr, *bLim_ = nullptr, *bDur_ = nullptr, *bCol_ = nullptr;
     CCMenuItemSpriteExtra *bEstimar_ = nullptr, *bGenerar_ = nullptr, *bCancelar_ = nullptr, *bInsertar_ = nullptr, *bVista_ = nullptr, *bReporte_ = nullptr, *bNuevo_ = nullptr;
     CCMenuItemSpriteExtra *bReanudar_ = nullptr, *bGuardado_ = nullptr;
+    ButtonSprite* sGuardado_ = nullptr;
 
     // insercion en el editor
     Insercion ins_;
@@ -1023,6 +1058,8 @@ protected:
     bool cancelaIns_ = false;
     long antesEditor_ = -1;
     double ultimoMs_ = 0;
+    RitmoGuardado ritmo_;
+    int guardados_ = 0, fallosGuardado_ = 0;   // de esta insercion
 
     CCMenuItemSpriteExtra* item(ButtonSprite* s, SEL_MenuHandler h, CCPoint pos) {
         auto* b = CCMenuItemSpriteExtra::create(s, this, h);
@@ -1060,7 +1097,8 @@ protected:
         bVista_ = item(boton("Vista previa", 0.45f), menu_selector(ShinyPopup::alVista), {-45.f, -118.f});
         bReporte_ = item(boton("Reporte", 0.45f), menu_selector(ShinyPopup::alReporte), {55.f, -118.f});
         bNuevo_ = item(boton("Otro video", 0.45f), menu_selector(ShinyPopup::alNuevo), {150.f, -118.f});
-        bGuardado_ = item(boton("Insertar guardado", 0.45f), menu_selector(ShinyPopup::alInsertarGuardado), {-95.f, -118.f});
+        sGuardado_ = boton("Insertar guardado", 0.45f);
+        bGuardado_ = item(sGuardado_, menu_selector(ShinyPopup::alInsertarGuardado), {-95.f, -118.f});
         bReanudar_ = item(boton("Reanudar", 0.45f), menu_selector(ShinyPopup::alReanudar), {95.f, -118.f});
 
         archivo_ = CCLabelBMFont::create("sin archivo", "chatFont.fnt");
@@ -1117,12 +1155,15 @@ protected:
         const bool insercion = std::filesystem::exists(rutaDe("insercion.pendiente"), ec);
         std::string m;
         if (insercion && hayGuardado_)
-            m = "La insercion anterior no termino (el juego se cerro). El nivel generado esta guardado: usa \"Insertar guardado\" para continuar sin generar otra vez.";
+            m = "La insercion anterior no termino (el juego se cerro). Lo que ya se habia puesto quedo guardado en el nivel: pulsa \"Continuar\" y sigue desde ahi, sin generar otra vez.";
+        else if (insercion)
+            m = "La insercion anterior no termino, pero ya no esta el nivel generado: hay que generarlo otra vez.";
         else if (hayActivo_)
             m = "El trabajo anterior se corto antes de terminar (el juego se cerro). El progreso se guardo: pulsa \"Reanudar\" y sigue donde se quedo.";
         else if (hayGuardado_)
             m = "Hay un nivel ya generado y guardado. Puedes insertarlo en el editor sin generar otra vez.";
         texto_->setString(m.c_str());
+        if (sGuardado_) sGuardado_->setString(insercion && hayGuardado_ ? "Continuar" : "Insertar guardado");
     }
 
     // el tramo de prueba no se recuerda a proposito: cada vez se empieza con el video completo
@@ -1492,18 +1533,30 @@ protected:
         const long antes = objetosEnEditor();
         MarcaInsercion m;
         const bool hayMarca = leerMarca(rutaDe("insercion.pendiente"), m);
-        // si una insercion anterior se corto y el nivel del editor conserva parte de ella, se ofrece seguir desde ahi
-        long presentes = 0;
-        if (hayMarca && antes >= 0 && m.base >= 0 && m.esperados == totalIns_) presentes = antes - m.base;
-        if (presentes > 0 && presentes < totalIns_) {
-            createQuickPopup("Continuar insercion",
-                             "El nivel que tienes abierto ya trae unos " + std::to_string(presentes) + " de " + std::to_string(totalIns_) +
-                             " objetos de una insercion anterior que se corto. Continuar desde ahi, o empezar de cero? (De cero se duplican los que ya estan; borralos antes.)",
-                             "Desde cero", "Continuar",
-                             [this, presentes](FLAlertLayer*, bool seguir) { empezarInsertar(seguir ? presentes : 0); });
+        // si una insercion anterior se corto y el nivel conserva lo que se alcanzo a guardar, se sigue desde ahi sin preguntar
+        const Reanudacion r = posicionReanudacion(hayMarca, m, antes, totalIns_);
+        if (!r.aviso.empty()) diario::escribir("reanudacion: " + r.aviso);
+        if (r.completo) {
+            borrarMarca(rutaDe("insercion.pendiente"));
+            diario::escribir("reanudacion: el nivel ya trae los " + std::to_string(totalIns_) + " objetos, no se inserta nada");
+            poner("El nivel abierto ya trae todos los objetos", 1);
+            ponerFase(Fase::Listo);
+            FLAlertLayer::create("Ya esta completo", "El nivel que tienes abierto ya trae los " + std::to_string(totalIns_) + " objetos. No se inserto nada para no duplicarlos.", "OK")->show();
+            return;
+        }
+        if (r.continuar) {
+            diario::escribir("reanudacion: el nivel ya trae " + std::to_string(r.desde) + " de " + std::to_string(totalIns_) + ", se sigue desde ahi");
+            Notification::create("Continuando desde el objeto " + std::to_string(r.desde) + " de " + std::to_string(totalIns_), NotificationIcon::Success)->show();
+            empezarInsertar(r.desde);
             return;
         }
         std::string msg = "Se van a agregar " + std::to_string(totalIns_) + " objetos al nivel que tienes abierto. Guarda una copia antes: puedes cancelar mientras se insertan, pero no hay deshacer despues.";
+        const double cada = Mod::get()->getSettingValue<double>("guardar-cada");
+        if (cada > 0) {
+            char g[200];
+            std::snprintf(g, sizeof g, "\n\nMientras se insertan el nivel se guarda solo cada %.1f s. Si el juego se cierra, vuelve a entrar y pulsa Continuar: sigue donde se quedo.", cada);
+            msg += g;
+        }
         const std::string aviso = advertenciaObjetos((antes > 0 ? antes : 0) + totalIns_);
         if (!aviso.empty()) msg += "\n\nEl nivel quedaria con " + std::to_string((antes > 0 ? antes : 0) + totalIns_) + " objetos. " + aviso + " Se va avisando si la memoria baja y puedes parar cuando quieras.";
         createQuickPopup("Insertar en el editor", msg, "Cancelar", "Insertar",
@@ -1522,15 +1575,22 @@ protected:
             return;
         }
         antesEditor_ = objetosEnEditor();
+        ritmo_ = RitmoGuardado();
+        ritmo_.cadaSeg = std::max(0.0, Mod::get()->getSettingValue<double>("guardar-cada"));
+        guardados_ = fallosGuardado_ = 0;
         MarcaInsercion m;
         m.esperados = totalIns_;
         m.base = antesEditor_ >= 0 ? antesEditor_ - desde : -1;
         m.hechos = desde;
         escribirMarca(rutaDe("insercion.pendiente"), m);
-        relojMarca_.reiniciar();
+        relojGuardado_.reiniciar();
         ultimoMs_ = 0;
-        diario::escribir("insercion: empieza con " + std::to_string(totalIns_) + " objetos (desde el " + std::to_string(desde) + "), el editor tiene " + std::to_string(antesEditor_));
-        texto_->setString("Insertando por tandas. El tamano de tanda se ajusta solo a lo que aguante el telefono. Cancelar quita lo agregado.");
+        char g[48];
+        if (ritmo_.cadaSeg > 0) std::snprintf(g, sizeof g, "guarda el nivel cada %.1f s", ritmo_.cadaSeg); else std::snprintf(g, sizeof g, "sin guardado automatico");
+        diario::escribir("insercion: empieza con " + std::to_string(totalIns_) + " objetos (desde el " + std::to_string(desde) + "), el editor tiene " + std::to_string(antesEditor_) + "; " + g);
+        texto_->setString(ritmo_.cadaSeg > 0
+                              ? "Insertando por tandas. El nivel se guarda solo: si el juego se cierra, abre el editor y pulsa Continuar. Cancelar quita lo agregado en esta vez."
+                              : "Insertando por tandas. El tamano de tanda se ajusta solo a lo que aguante el telefono. Cancelar quita lo agregado.");
         ponerFase(Fase::Insertando);
         this->schedule(schedule_selector(ShinyPopup::pasoInsertar), 0.f);
     }
@@ -1549,13 +1609,64 @@ protected:
         escribirMarca(rutaDe("insercion.pendiente"), m);
     }
 
+    // guarda el nivel del editor en el disco igual que "Guardar" del menu de pausa: el nivel abierto pasa a su registro y se escribe
+    // el archivo de niveles creados. El progreso solo se anota despues de esto, asi lo anotado esta de verdad en el disco
+    bool escribirNivelEnDisco() {
+        const sc::Cronometro reloj;
+        bool bien = false;
+        if (lel_ && lel_->saveLevel()) {
+            auto* niveles = LocalLevelManager::get();
+            bien = niveles && niveles->save(false);
+        }
+        ritmo_.ultimoSeg = reloj.seg();
+        relojGuardado_.reiniciar();
+        if (bien) { guardados_++; return true; }
+        fallosGuardado_++;
+        diario::escribir("no se pudo guardar el nivel del editor en el disco (" + std::to_string(fallosGuardado_) + " fallos en esta insercion)");
+        if (fallosGuardado_ == 1)
+            Notification::create("No se pudo guardar el nivel: si el juego se cierra se pierde lo insertado", NotificationIcon::Warning, 4.f)->show();
+        if (fallosGuardado_ >= 3) {
+            ritmo_.cadaSeg = 0;
+            diario::escribir("se deja de guardar solo tras 3 fallos");
+        }
+        return false;
+    }
+
+    bool guardarEnDisco() {
+        if (!escribirNivelEnDisco()) return false;
+        guardarMarca();
+        return true;
+    }
+
+    // anotar el progreso: con guardado automatico se guarda el nivel antes; sin el (o si falla) queda solo la marca
+    void guardarProgreso() {
+        if (ritmo_.cadaSeg > 0 && guardarEnDisco()) return;
+        guardarMarca();
+    }
+
+    // quita lo creado en esta vez y deja el disco igual que la memoria. Lo de una insercion anterior se queda y la marca sigue
+    // apuntando a ello, para poder continuar; si no habia nada anterior la marca se borra
+    void deshacerEstaVez() {
+        quitarCreados();
+        if (guardados_ > 0) escribirNivelEnDisco();
+        if (ins_.previos > 0) {
+            MarcaInsercion m;
+            m.esperados = ins_.esperados;
+            m.base = antesEditor_ >= 0 ? antesEditor_ - ins_.previos : -1;
+            m.hechos = ins_.previos;
+            escribirMarca(rutaDe("insercion.pendiente"), m);
+        } else {
+            borrarMarca(rutaDe("insercion.pendiente"));
+        }
+    }
+
     // poca memoria libre: se frena antes de que el sistema cierre el juego y se deja decidir
     void pausarPorMemoria(long libreKb) {
         this->unschedule(schedule_selector(ShinyPopup::pasoInsertar));
-        guardarMarca();
+        guardarProgreso();
         diario::escribir("insercion en pausa: poca memoria libre, van " + std::to_string(ins_.hechos()) + " de " + std::to_string(ins_.esperados));
         char b[420];
-        std::snprintf(b, sizeof b, "Queda poca memoria libre en el telefono (%ld MB). Van %ld de %ld objetos. Si sigues, el juego puede cerrarse. Lo recomendable es parar, guardar el nivel, cerrar otras apps y luego continuar con \"Insertar guardado\".",
+        std::snprintf(b, sizeof b, "Queda poca memoria libre en el telefono (%ld MB). Van %ld de %ld objetos. Si sigues, el juego puede cerrarse. Lo recomendable es parar, guardar el nivel, cerrar otras apps y luego pulsar \"Continuar\".",
                       libreKb / 1024, ins_.hechos(), ins_.esperados);
         createQuickPopup("Memoria baja", b, "Parar aqui", "Seguir",
                          [this](FLAlertLayer*, bool seguir) {
@@ -1571,25 +1682,27 @@ protected:
     // se deja lo ya insertado y se conserva la marca para poder continuar despues
     void pararInsercion() {
         creados_.clear();
-        guardarMarca();
+        guardarProgreso();
         const long hechos = ins_.hechos(), total = ins_.esperados;
         diario::escribir("insercion detenida con " + std::to_string(hechos) + " de " + std::to_string(total));
         poner(("Insercion detenida: " + std::to_string(hechos) + " de " + std::to_string(total) + " objetos").c_str(), total > 0 ? double(hechos) / double(total) : 0);
         ponerFase(Fase::Listo);
         FLAlertLayer::create("Insercion detenida",
-                             "Se insertaron " + std::to_string(hechos) + " de " + std::to_string(total) + " objetos y se dejaron en el nivel. Guarda el nivel; cuando quieras, \"Insertar guardado\" ofrece continuar desde ahi.", "OK")->show();
+                             "Se insertaron " + std::to_string(hechos) + " de " + std::to_string(total) + " objetos y se dejaron en el nivel. Guarda el nivel; cuando quieras, \"Continuar\" sigue desde ahi.", "OK")->show();
     }
 
     // se inserta por tandas para no congelar el juego con un solo createObjectsFromString enorme.
-    // Cada tanda se comprueba contra lo que devuelve el editor: si falta algo se detiene y se deshace todo
+    // Cada tanda se comprueba contra lo que devuelve el editor: si falta algo se detiene y se deshace todo lo de esta vez
     void pasoInsertar(float) {
         if (cancelaIns_) {
             this->unschedule(schedule_selector(ShinyPopup::pasoInsertar));
             const long quitados = long(creados_.size());
-            quitarCreados();
-            borrarMarca(rutaDe("insercion.pendiente"));
+            deshacerEstaVez();
             diario::escribir("insercion cancelada por el usuario; se quitaron " + std::to_string(quitados) + " objetos");
-            poner("Insercion cancelada, se quitaron los objetos agregados", 0);
+            if (ins_.previos > 0)
+                poner(("Cancelado: se quitaron los de esta vez; los " + std::to_string(ins_.previos) + " anteriores siguen en el nivel (Continuar sigue desde ahi)").c_str(), 0);
+            else
+                poner("Insercion cancelada, se quitaron los objetos agregados", 0);
             ponerFase(Fase::Listo);
             return;
         }
@@ -1618,17 +1731,22 @@ protected:
             const std::string motivo = ins_.error;
             const long quitados = long(creados_.size());
             diario::escribir("la insercion fallo: " + motivo + "; se quitan " + std::to_string(quitados));
-            quitarCreados();
-            borrarMarca(rutaDe("insercion.pendiente"));
+            deshacerEstaVez();
             poner(("La insercion fallo: " + motivo).c_str(), 0);
             ponerFase(Fase::Listo);
-            FLAlertLayer::create("La insercion no se completo",
-                                 motivo + "\n\nSe quitaron los " + std::to_string(quitados) + " objetos que si se habian creado para no dejar el nivel a medias. Guarda una copia, baja el limite de objetos e intenta de nuevo.",
-                                 "OK")->show();
+            std::string cola = "\n\nSe quitaron los " + std::to_string(quitados) + " objetos que si se habian creado en esta vez para no dejar el nivel a medias.";
+            if (ins_.previos > 0) cola += " Los " + std::to_string(ins_.previos) + " de la insercion anterior siguen en el nivel y \"Continuar\" sigue desde ahi.";
+            cola += " Guarda una copia, baja el limite de objetos e intenta de nuevo.";
+            FLAlertLayer::create("La insercion no se completo", motivo + cola, "OK")->show();
             return;
         }
         ins_.ajustar(ultimoMs_);
-        if (relojMarca_.seg() > 0.4) { guardarMarca(); relojMarca_.reiniciar(); }
+        if (!ins_.fin && ritmo_.toca(relojGuardado_.seg())) {
+            guardarEnDisco();
+        } else if (ritmo_.cadaSeg <= 0 && relojGuardado_.seg() > 0.4) {
+            guardarMarca();
+            relojGuardado_.reiniciar();
+        }
         if (ins_.fin) {
             this->unschedule(schedule_selector(ShinyPopup::pasoInsertar));
             const long total = ins_.hechos();
@@ -1640,8 +1758,12 @@ protected:
                 diario::escribir("aviso: " + extra);
             }
             creados_.clear();
-            borrarMarca(rutaDe("insercion.pendiente"));
-            diario::escribir("insercion terminada: " + std::to_string(total) + " de " + std::to_string(ins_.esperados) + " objetos, " + std::to_string(ins_.tandas) + " tandas");
+            // el ultimo guardado deja el nivel completo en el disco; la marca solo se borra si salio bien
+            const bool guardaba = ritmo_.cadaSeg > 0;
+            const bool guardado = !guardaba || escribirNivelEnDisco();
+            if (guardado) borrarMarca(rutaDe("insercion.pendiente")); else guardarMarca();
+            diario::escribir("insercion terminada: " + std::to_string(total) + " de " + std::to_string(ins_.esperados) + " objetos, " + std::to_string(ins_.tandas) + " tandas, " + std::to_string(guardados_) + " guardados" + (guardado ? "" : " (el ultimo fallo)"));
+            if (guardaba && !guardado) extra += "\nNo se pudo guardar el nivel al final: guardalo tu desde el menu de pausa.";
             poner(("Insertado: " + std::to_string(total) + " de " + std::to_string(ins_.esperados) + " objetos" + extra).c_str(), 1);
             ponerFase(Fase::Listo);
             Notification::create("Nivel insertado (" + std::to_string(total) + " objetos)", NotificationIcon::Success)->show();

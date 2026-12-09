@@ -4,7 +4,7 @@
 		"android": "2.2091",
 		"win": "2.2091"
 	},
-	"version": "v0.2.4",
+	"version": "v0.2.5",
 	"id": "xdkldy.shinycons-generator-levels",
 	"name": "ShinyCons Generator-levels",
 	"developer": "xdkldy",
@@ -25,6 +25,14 @@
 			"default": 80000,
 			"min": 5000,
 			"max": 2000000
+		},
+		"guardar-cada": {
+			"type": "float",
+			"name": "Guardar el nivel cada (segundos)",
+			"description": "Mientras se inserta en el editor, el nivel se guarda en el disco cada tantos segundos (0 = no guardar solo). Si el juego se cierra, al volver a entrar \"Continuar\" sigue donde se quedo. Con niveles enormes guardar tarda mas y el intervalo sube solo.",
+			"default": 1,
+			"min": 0,
+			"max": 60
 		}
 	}
 }

@@ -97,6 +97,12 @@ public:
     cocos2d::CCArray* m_objects = nullptr;
     cocos2d::CCArray* createObjectsFromString(const std::string&, bool, bool) { return nullptr; }
     void removeObject(GameObject*, bool) {}
+    bool saveLevel() { return true; }
+};
+class LocalLevelManager {
+public:
+    static LocalLevelManager* get() { static LocalLevelManager m; return &m; }
+    bool save(bool) { return true; }
 };
 class FLAlertLayer : public cocos2d::CCNode {
 public:

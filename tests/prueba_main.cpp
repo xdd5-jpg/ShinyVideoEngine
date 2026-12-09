@@ -607,6 +607,121 @@ static void t_aceleraciones_exactas() {
     chequear(malos == 0, "conversion a Oklab con memoria = aLab", num(double(colores)) + " colores, " + num(double(malos)) + " distintos");
 }
 
+// Editor de mentira para probar "se cierra el juego, vuelvo a entrar y pulso Continuar": lo que hay en memoria se pierde al
+// cerrarse y solo queda lo que se guardo en el disco
+struct EditorCaido {
+    long base = 500;                    // objetos que ya tenia el nivel
+    std::vector<std::string> memoria;   // lo insertado, en el editor abierto
+    std::vector<std::string> disco;     // lo insertado que alcanzo a guardarse
+    long contar() const { return base + long(memoria.size()); }
+    long crea(const std::string& texto) {
+        long c = 0;
+        size_t f = 0;
+        while (f < texto.size()) {
+            const size_t e = texto.find(';', f);
+            if (e == std::string::npos) break;
+            memoria.push_back(texto.substr(f, e - f));
+            c++;
+            f = e + 1;
+        }
+        return c;
+    }
+    void guardar() { disco = memoria; }
+    void cerrarse() { memoria = disco; }
+};
+
+static void t_continuar_tras_cierre() {
+    std::printf("\n== guardado cada segundo y continuar tras un cierre del juego ==\n");
+    {   // el intervalo respeta lo pedido y sube si guardar tarda
+        RitmoGuardado r;
+        r.cadaSeg = 1.0; r.ultimoSeg = 0.1;
+        chequear(!r.toca(0.99) && r.toca(1.0), "guardado cada 1 s cuando guardar es rapido", num(r.intervalo(), "%.2f"));
+        r.ultimoSeg = 3.0;
+        chequear(!r.toca(5.9) && r.toca(6.0), "si guardar tarda 3 s el intervalo sube a 6 s (guardar no pasa de un tercio del tiempo)", num(r.intervalo(), "%.1f"));
+        r.cadaSeg = 0;
+        chequear(!r.toca(1000), "con 0 no se guarda solo");
+    }
+    {   // donde seguir segun lo que dice la marca y lo que trae el nivel
+        MarcaInsercion m; m.esperados = 1000; m.base = 500; m.hechos = 300;
+        Reanudacion r = posicionReanudacion(true, m, 800, 1000);
+        chequear(r.continuar && r.desde == 300 && r.aviso.empty(), "marca y nivel coinciden: se sigue desde 300", std::to_string(r.desde));
+        r = posicionReanudacion(true, m, 950, 1000);
+        chequear(r.continuar && r.desde == 450 && !r.aviso.empty(), "el nivel tiene mas que la marca (el juego se cerro entre guardar y anotar): manda el nivel", std::to_string(r.desde));
+        r = posicionReanudacion(true, m, 500, 1000);
+        chequear(!r.continuar && !r.completo && !r.aviso.empty(), "el nivel no conserva nada: empezar de cero");
+        r = posicionReanudacion(true, m, 1500, 1000);
+        chequear(r.completo && !r.continuar, "el nivel ya trae todo: no se inserta de nuevo");
+        r = posicionReanudacion(false, m, 800, 1000);
+        chequear(!r.continuar && !r.completo, "sin marca no se reanuda");
+        MarcaInsercion otra = m; otra.esperados = 999;
+        r = posicionReanudacion(true, otra, 800, 1000);
+        chequear(!r.continuar && !r.completo, "la marca es de otro nivel (otro total): no se reanuda");
+        r = posicionReanudacion(true, m, -1, 1000);
+        chequear(!r.continuar, "si no se pudo contar el editor no se reanuda");
+    }
+
+    // el ciclo completo: entrar, Continuar, cierre, entrar, Continuar... hasta que se complete, con cierres en cualquier punto
+    // (tambien justo despues de guardar y antes de anotar la marca, y justo antes de borrarla al terminar)
+    const std::string ruta = (carpeta / "marca_ciclo.pendiente").string();
+    int simulaciones = 0, malas = 0, totalCierres = 0, sinTerminar = 0;
+    std::string primeraMala;
+    for (int semilla = 1; semilla <= 400; semilla++) {
+        sc::Rng g(1000 + semilla);
+        const long total = 800 + long(g.unit() * 6000);
+        std::string nivel;
+        for (long i = 0; i < total; i++) nivel += "obj" + std::to_string(i) + ";";
+        const double pCierre = 0.03 + g.unit() * 0.30;       // probabilidad de cierre por tanda
+        const int cadaTandas = 1 + int(g.unit() * 4);        // cada cuantas tandas toca guardar (el "cada segundo")
+        borrarMarca(ruta);
+        EditorCaido ed;
+        ed.base = 100 + long(g.unit() * 5000);
+        bool completo = false;
+        int cierres = 0;
+        for (int sesion = 0; sesion < 500 && !completo; sesion++) {
+            // entrar y pulsar Continuar (o Insertar si no hay nada que continuar)
+            MarcaInsercion mar;
+            const bool hayMarca = leerMarca(ruta, mar);
+            const Reanudacion r = posicionReanudacion(hayMarca, mar, ed.contar(), total);
+            if (r.completo) { borrarMarca(ruta); completo = true; break; }
+            const long desde = r.continuar ? r.desde : 0;
+            Insercion in;
+            in.porTanda = 20 + int(g.unit() * 200);
+            if (!in.iniciar(nivel, total, desde)) { primeraMala = "iniciar fallo: " + in.error; break; }
+            MarcaInsercion m0; m0.esperados = total; m0.base = ed.contar() - desde; m0.hechos = desde;
+            escribirMarca(ruta, m0);
+            int desdeGuardar = 0;
+            bool cerro = false;
+            while (!in.fin) {
+                if (!in.paso([&](const std::string& t) { return ed.crea(t); })) { primeraMala = "paso fallo: " + in.error; cerro = true; break; }
+                if (g.unit() < pCierre && !in.fin) { ed.cerrarse(); cerro = true; cierres++; break; }
+                if (++desdeGuardar >= cadaTandas || in.fin) {
+                    desdeGuardar = 0;
+                    ed.guardar();
+                    if (g.unit() < 0.15 && !in.fin) { ed.cerrarse(); cerro = true; cierres++; break; }   // cierre entre guardar y anotar
+                    MarcaInsercion m; m.esperados = total; m.base = m0.base; m.hechos = in.hechos();
+                    escribirMarca(ruta, m);
+                }
+            }
+            if (cerro) continue;
+            if (g.unit() < 0.1) { ed.cerrarse(); cierres++; continue; }          // cierre al terminar, antes de borrar la marca
+            borrarMarca(ruta);
+            completo = true;
+        }
+        simulaciones++;
+        totalCierres += cierres;
+        // al final el editor tiene exactamente los objetos del nivel, cada uno una vez y en orden
+        bool igual = completo && long(ed.memoria.size()) == total;
+        if (igual)
+            for (long i = 0; i < total && igual; i++) igual = ed.memoria[size_t(i)] == "obj" + std::to_string(i);
+        if (!completo) sinTerminar++;
+        if (!igual) { malas++; if (primeraMala.empty()) primeraMala = "semilla " + std::to_string(semilla) + ": " + std::to_string(ed.memoria.size()) + " de " + std::to_string(total); }
+    }
+    chequear(malas == 0, "tras cierres en cualquier punto el nivel termina con todos los objetos, sin faltar ni repetir",
+             std::to_string(simulaciones) + " simulaciones, " + std::to_string(totalCierres) + " cierres, " + std::to_string(malas) + " mal" + (primeraMala.empty() ? "" : " (" + primeraMala + ")"));
+    chequear(sinTerminar == 0, "todas las simulaciones llegan a completarse", std::to_string(sinTerminar) + " sin completar");
+    borrarMarca(ruta);
+}
+
 int main() {
     carpeta = fs::temp_directory_path() / ("shinycons_prueba_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     fs::create_directories(carpeta);
@@ -618,6 +733,7 @@ int main() {
     t_ajustes_fijos();
     t_insercion_adaptativa();
     t_aceleraciones_exactas();
+    t_continuar_tras_cierre();
     std::error_code ec;
     fs::remove_all(carpeta, ec);
     std::printf("\nresumen: %d ok, %d fallas\n", bien, mal);
