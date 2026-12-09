@@ -774,24 +774,41 @@ static Reanudacion posicionReanudacion(bool hayMarca, const MarcaInsercion& m, l
 // y para la insercion en el editor. No pone tope: avisa y deja decidir
 static std::string advertenciaObjetos(long total) {
     if (total > 1000000)
-        return "ADVERTENCIA: es una cantidad extrema (mas de un millon de objetos). Es muy probable que el editor se ponga lento, que el juego se cierre o que no te deje jugar el nivel. Guarda tus niveles antes de seguir.";
+        return "ADVERTENCIA: cantidad extrema (mas de un millon de objetos). Es muy probable que el editor vaya lento, que el juego se cierre o que no te deje jugar el nivel.";
     if (total > 400000)
-        return "ADVERTENCIA: son muchisimos objetos. Lo mas probable es que el editor vaya muy lento y que el juego se cierre, sobre todo al insertarlos o al probar el nivel. Guarda tus niveles antes.";
+        return "ADVERTENCIA: son muchisimos objetos. El editor puede ir muy lento y el juego cerrarse al insertarlos o al probar el nivel.";
     if (total > 150000)
         return "Ojo: con tantos objetos el juego puede ir lento o cerrarse en el telefono, sobre todo al insertarlos.";
     return std::string();
 }
 
-// pregunta que se le hace al usuario cuando lo que pidio no cabe en el limite de objetos. `fijos` = los ajustes se fijaron a mano.
-// No hay tope: con "si" se usan los objetos extra que hacen falta, con "no" no se genera nada
+// preguntas cuando lo pedido no cabe en el limite de objetos. El titulo dice cuantos faltan y el cuerpo es corto a proposito: la ventana
+// tiene que caber en la pantalla de un telefono. `fijos` = los ajustes se fijaron a mano. No hay tope: con "si" se usan los objetos
+// extra que hacen falta, con "no" no se genera nada
+static std::string tituloMasObjetos(const sc::Resultado& r, long limite) {
+    return "Se necesitan " + std::to_string(std::max(1L, r.necesarios - limite)) + " objetos mas";
+}
+
 static std::string textoMasObjetos(const sc::Resultado& r, long limite, bool fijos = true) {
-    const long falta = std::max(1L, r.necesarios - limite);
-    std::string s = "Se necesitan " + std::to_string(falta) + " objetos mas (unos " + std::to_string(r.necesarios) + " en total; el limite actual es " + std::to_string(limite) + ").";
-    s += fijos ? " Es lo que piden los ajustes que fijaste; no se bajo la calidad por cuenta propia."
-               : " Con el limite actual habria que bajar la calidad mas de lo que permite el perfil.";
+    std::string s = fijos ? "Con lo que fijaste se necesitan unos " + std::to_string(r.necesarios) + " objetos en total (el limite actual es " + std::to_string(limite) + "). No se bajo la calidad por cuenta propia."
+                          : "Con el limite actual (" + std::to_string(limite) + ") habria que bajar la calidad mas de lo que permite el perfil; para mantenerla hacen falta unos " + std::to_string(r.necesarios) + " objetos.";
     const std::string aviso = advertenciaObjetos(r.necesarios);
-    if (!aviso.empty()) s += "\n\n" + aviso;
-    s += "\n\nSi dices que si, se usan esos objetos extra. Si dices que no, no se genera nada.\n\nDeseas continuar?";
+    if (!aviso.empty()) s += "\n" + aviso;
+    s += "\nSi = usar los objetos extra. No = no generar nada.";
+    return s;
+}
+
+// pregunta antes de insertar en el editor
+static std::string textoInsertar(long agregar, long antes, double cadaSeg) {
+    std::string s = "Se agregan " + std::to_string(agregar) + " objetos al nivel abierto. Guarda una copia antes; puedes cancelar mientras se insertan.";
+    if (cadaSeg > 0) {
+        char g[120];
+        std::snprintf(g, sizeof g, "\nSe guarda solo cada %.1f s: si el juego se cierra, vuelve a entrar y pulsa Continuar.", cadaSeg);
+        s += g;
+    }
+    const long total = (antes > 0 ? antes : 0) + agregar;
+    const std::string aviso = advertenciaObjetos(total);
+    if (!aviso.empty()) s += "\nEl nivel quedaria con " + std::to_string(total) + " objetos. " + aviso;
     return s;
 }
 
@@ -1016,6 +1033,68 @@ static void asegurarIndicador(CCNode* padre) {
     if (padre->getChildByID("shinycons-indicador"_spr)) return;
     if (auto* i = Indicador::create()) padre->addChild(i, 9999);
 }
+
+// pregunta de dos botones que se ajusta a la pantalla: mide el texto y, si no cabe en el alto del telefono, lo achica hasta que quepa.
+// Cerrarla con la X o con atras cuenta como responder que no
+class AvisoPopup : public Popup {
+protected:
+    std::function<void(bool)> alResponder_;
+    bool respondido_ = false;
+
+    bool init(const std::string& titulo, const std::string& texto, const char* no, const char* si, std::function<void(bool)> alResponder) {
+        const auto ws = CCDirector::get()->getWinSize();
+        const float ancho = std::min(340.f, ws.width - 60.f);
+        const float arriba = 36.f, abajo = 54.f;                   // lo que ocupan el titulo y los botones
+        const float maxAlto = ws.height - 16.f - arriba - abajo;
+        auto* t = CCLabelBMFont::create(texto.c_str(), "chatFont.fnt");
+        t->setAlignment(kCCTextAlignmentCenter);
+        float escala = 0.6f;
+        for (int i = 0; i < 8; i++) {
+            t->setScale(escala);
+            t->setWidth(ancho / escala);
+            const float alto = std::max(20.f, t->getContentSize().height * escala);
+            if (alto <= maxAlto || escala <= 0.3f) break;
+            escala = std::max(0.3f, escala * maxAlto / alto * 0.97f);
+        }
+        const float alto = std::max(20.f, t->getContentSize().height * escala);
+        if (!Popup::init(ancho + 40.f, alto + arriba + abajo)) return false;
+        alResponder_ = std::move(alResponder);
+        this->setTitle(titulo);
+        m_mainLayer->addChildAtPosition(t, Anchor::Center, {0.f, (abajo - arriba) / 2.f});
+        const float y = -(alto + arriba + abajo) / 2.f + 26.f;
+        auto boton2 = [&](const char* txt, SEL_MenuHandler h, float x) {
+            auto* b = CCMenuItemSpriteExtra::create(boton(txt, 0.55f), this, h);
+            m_buttonMenu->addChildAtPosition(b, Anchor::Center, {x, y});
+        };
+        if (no && *no) {
+            boton2(no, menu_selector(AvisoPopup::alNo), -70.f);
+            boton2(si, menu_selector(AvisoPopup::alSi), 70.f);
+        } else {
+            boton2(si, menu_selector(AvisoPopup::alSi), 0.f);
+        }
+        return true;
+    }
+
+    void responder(bool si) {
+        if (respondido_) return;
+        respondido_ = true;
+        auto cb = std::move(alResponder_);
+        Popup::onClose(nullptr);
+        if (cb) cb(si);
+    }
+
+    void alSi(CCObject*) { responder(true); }
+    void alNo(CCObject*) { responder(false); }
+
+public:
+    void onClose(CCObject*) override { responder(false); }
+
+    static void mostrar(const std::string& titulo, const std::string& texto, const char* no, const char* si, std::function<void(bool)> alResponder) {
+        auto* p = new AvisoPopup();
+        if (p->init(titulo, texto, no, si, std::move(alResponder))) { p->autorelease(); p->show(); return; }
+        delete p;
+    }
+};
 
 class ShinyPopup : public Popup {
 protected:
@@ -1464,19 +1543,18 @@ protected:
     // sin tope: se dice cuantos objetos hacen falta, con la advertencia que corresponda, y se deja decidir
     void preguntarMasObjetos(std::shared_ptr<Trabajo> t) {
         const long nuevo = ((t->res.necesarios + 999) / 1000) * 1000;
-        const long falta = std::max(1L, t->res.necesarios - t->aj.presupuesto);
         diario::escribir("faltan objetos: necesarios " + std::to_string(t->res.necesarios) + ", limite " + std::to_string(t->aj.presupuesto));
-        createQuickPopup(("Se necesitan " + std::to_string(falta) + " objetos mas").c_str(), textoMasObjetos(t->res, t->aj.presupuesto, t->aj.fijarManual), "No", "Si",
-                         [this, t, nuevo](FLAlertLayer*, bool seguir) {
-                             if (!seguir) {
-                                 descartarCola(*t);
-                                 g_trabajo.reset();
-                                 texto_->setString("No se genero nada. Puedes subir el limite a mano, o bajar la resolucion, los fps o los colores.");
-                                 return;
-                             }
-                             diario::escribir("el usuario acepto usar el limite de " + std::to_string(nuevo) + " objetos");
-                             lanzar(false, t, nuevo);
-                         });
+        AvisoPopup::mostrar(tituloMasObjetos(t->res, t->aj.presupuesto), textoMasObjetos(t->res, t->aj.presupuesto, t->aj.fijarManual), "No", "Si",
+                            [this, t, nuevo](bool seguir) {
+                                if (!seguir) {
+                                    descartarCola(*t);
+                                    g_trabajo.reset();
+                                    texto_->setString("No se genero nada. Puedes subir el limite a mano, o bajar la resolucion, los fps o los colores.");
+                                    return;
+                                }
+                                diario::escribir("el usuario acepto usar el limite de " + std::to_string(nuevo) + " objetos");
+                                lanzar(false, t, nuevo);
+                            });
     }
 
     void alVista(CCObject*) {
@@ -1550,17 +1628,8 @@ protected:
             empezarInsertar(r.desde);
             return;
         }
-        std::string msg = "Se van a agregar " + std::to_string(totalIns_) + " objetos al nivel que tienes abierto. Guarda una copia antes: puedes cancelar mientras se insertan, pero no hay deshacer despues.";
-        const double cada = Mod::get()->getSettingValue<double>("guardar-cada");
-        if (cada > 0) {
-            char g[200];
-            std::snprintf(g, sizeof g, "\n\nMientras se insertan el nivel se guarda solo cada %.1f s. Si el juego se cierra, vuelve a entrar y pulsa Continuar: sigue donde se quedo.", cada);
-            msg += g;
-        }
-        const std::string aviso = advertenciaObjetos((antes > 0 ? antes : 0) + totalIns_);
-        if (!aviso.empty()) msg += "\n\nEl nivel quedaria con " + std::to_string((antes > 0 ? antes : 0) + totalIns_) + " objetos. " + aviso + " Se va avisando si la memoria baja y puedes parar cuando quieras.";
-        createQuickPopup("Insertar en el editor", msg, "Cancelar", "Insertar",
-                         [this](FLAlertLayer*, bool aceptar) { if (aceptar) empezarInsertar(0); });
+        AvisoPopup::mostrar("Insertar en el editor", textoInsertar(totalIns_, antes, Mod::get()->getSettingValue<double>("guardar-cada")), "Cancelar", "Insertar",
+                            [this](bool aceptar) { if (aceptar) empezarInsertar(0); });
     }
 
     void empezarInsertar(long desde) {
@@ -1668,15 +1737,15 @@ protected:
         char b[420];
         std::snprintf(b, sizeof b, "Queda poca memoria libre en el telefono (%ld MB). Van %ld de %ld objetos. Si sigues, el juego puede cerrarse. Lo recomendable es parar, guardar el nivel, cerrar otras apps y luego pulsar \"Continuar\".",
                       libreKb / 1024, ins_.hechos(), ins_.esperados);
-        createQuickPopup("Memoria baja", b, "Parar aqui", "Seguir",
-                         [this](FLAlertLayer*, bool seguir) {
-                             if (seguir) {
-                                 ins_.ramMinKb = 0;
-                                 this->schedule(schedule_selector(ShinyPopup::pasoInsertar), 0.f);
-                             } else {
-                                 pararInsercion();
-                             }
-                         });
+        AvisoPopup::mostrar("Memoria baja", b, "Parar aqui", "Seguir",
+                            [this](bool seguir) {
+                                if (seguir) {
+                                    ins_.ramMinKb = 0;
+                                    this->schedule(schedule_selector(ShinyPopup::pasoInsertar), 0.f);
+                                } else {
+                                    pararInsercion();
+                                }
+                            });
     }
 
     // se deja lo ya insertado y se conserva la marca para poder continuar despues

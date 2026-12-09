@@ -192,6 +192,8 @@ protected:
     cocos2d::CCMenu* m_buttonMenu = nullptr;
     bool init(float, float, ZStringView = "GJ_square01.png") { m_mainLayer = new cocos2d::CCNode(); m_buttonMenu = new cocos2d::CCMenu(); return true; }
     void setTitle(std::string) {}
+public:
+    virtual void onClose(cocos2d::CCObject*) {}
 };
 
 namespace file {

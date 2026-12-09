@@ -363,7 +363,8 @@ static void t_ajustes_fijos() {
         chequear(contiene(t->res.error, "faltan") && contiene(t->res.error, "No se redujo nada"), "el mensaje explica cuantos faltan y que no se toco nada", t->res.error);
         chequear(t->res.nivel.empty() && t->cola != nullptr, "no se genera nada y se conserva lo ya leido para reintentar");
         const std::string q = textoMasObjetos(t->res, 2000);
-        chequear(contiene(q, "objetos mas") && contiene(q, "Deseas continuar") && contiene(q, num(double(necesarios - 2000))), "la pregunta pide el numero de objetos que faltan y si desea continuar", q);
+        const std::string tit = tituloMasObjetos(t->res, 2000);
+        chequear(contiene(tit, num(double(necesarios - 2000)) + " objetos mas") && contiene(q, num(double(necesarios))) && contiene(q, "Si = usar los objetos extra"), "el titulo dice cuantos objetos faltan y el cuerpo el total y que hace Si", tit + " | " + q);
         // reintento con el limite subido, reutilizando la cola
         auto t2 = preparar(ruta);
         t2->aj = t->aj;
@@ -471,16 +472,23 @@ static void t_insercion_adaptativa() {
         borrarMarca(r);
         chequear(!fs::exists(r) && !leerMarca(r, x), "la marca se borra");
     }
+    {   // las preguntas tienen que caber en la pantalla de un telefono: textos cortos aunque haya advertencia extrema
+        sc::Resultado r; r.necesarios = 3000000;
+        const std::string a = textoMasObjetos(r, 80000), b = textoMasObjetos(r, 80000, false), c = textoInsertar(1851974, 20000, 1.0);
+        chequear(a.size() < 420 && b.size() < 470 && c.size() < 520, "los textos de las preguntas son cortos incluso con la advertencia extrema", num(double(a.size())) + ", " + num(double(b.size())) + ", " + num(double(c.size())) + " caracteres");
+        chequear(contiene(c, "1851974 objetos") && contiene(c, "Continuar") && contiene(c, "ADVERTENCIA") && contiene(c, "1871974"), "la pregunta de insertar dice cuantos son, que pasa si se cierra y el total del nivel");
+        chequear(!contiene(textoInsertar(5000, 100, 0), "Se guarda solo") && !contiene(textoInsertar(5000, 100, 1.0), "ADVERTENCIA"), "sin guardado automatico no lo promete y con pocos objetos no avisa");
+    }
     {   // aviso de objetos de mas
         sc::Resultado r; r.necesarios = 200000;
         const std::string q = textoMasObjetos(r, 80000);
-        chequear(contiene(q, "120000 objetos mas") && contiene(q, "Ojo") && !contiene(q, "ADVERTENCIA"), "con muchos objetos la pregunta avisa del riesgo en el telefono");
-        chequear(contiene(q, "Si dices que si, se usan esos objetos extra") && contiene(q, "Si dices que no, no se genera nada"), "explica que pasa con si y con no");
+        chequear(contiene(tituloMasObjetos(r, 80000), "120000 objetos mas") && contiene(q, "Ojo") && !contiene(q, "ADVERTENCIA"), "con muchos objetos la pregunta avisa del riesgo en el telefono");
+        chequear(contiene(q, "Si = usar los objetos extra") && contiene(q, "No = no generar nada"), "explica que pasa con si y con no");
         r.necesarios = 500000;
         chequear(contiene(textoMasObjetos(r, 80000), "ADVERTENCIA") && contiene(textoMasObjetos(r, 80000), "muchisimos"), "con medio millon la advertencia es fuerte");
         r.necesarios = 3000000;
         const std::string e = textoMasObjetos(r, 80000, false);
-        chequear(contiene(e, "extrema") && contiene(e, "2920000 objetos mas") && contiene(e, "bajar la calidad mas de lo que permite el perfil"), "sin tope: 3 millones se pregunta igual, con la advertencia extrema y sin decir que se fijo nada");
+        chequear(contiene(e, "extrema") && contiene(tituloMasObjetos(r, 80000), "2920000 objetos mas") && contiene(e, "bajar la calidad mas de lo que permite el perfil"), "sin tope: 3 millones se pregunta igual, con la advertencia extrema y sin decir que se fijo nada");
         chequear(advertenciaObjetos(80000).empty() && advertenciaObjetos(150000).empty() && !advertenciaObjetos(150001).empty(), "la advertencia empieza pasados los 150000 objetos");
         r.necesarios = 200000;
         r.necesarios = 90000;

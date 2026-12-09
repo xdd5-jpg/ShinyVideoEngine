@@ -74,6 +74,16 @@ Lo que se comprobo aqui es la logica: el modelo de editor que pierde lo no guard
 al azar (1009 en 400 simulaciones, incluidos los de entre guardar y anotar y los de justo antes de borrar la marca) el nivel termina siempre con todos los objetos,
 cada uno una vez y en orden; si se reanuda desde lo que dice la marca en vez de lo que trae el nivel, la prueba falla (142 de 400), asi que la prueba si detecta el error.
 
+## Ventanas que no caben en el telefono (v0.2.6)
+
+La pregunta de "Insertar en el editor" y la de "Se necesitan N objetos mas" usaban `createQuickPopup`, que no se ajusta al alto de la pantalla: con la
+advertencia extrema (mas de un millon de objetos) el texto pasaba del alto del S25 FE. Ahora esas dos preguntas, y la de memoria baja, usan una ventana propia
+(`AvisoPopup`) que mide el texto y, si no cabe en el alto de la pantalla, lo achica hasta que quepa. Ademas los textos son bastante mas cortos (el titulo dice cuantos
+faltan y el cuerpo va al grano: de unos 700 caracteres a unos 340-390). Cerrar con la X o con atras cuenta como "No".
+
+Lo que se comprobo aqui: que los textos son cortos aun con la advertencia extrema, que dicen lo que tienen que decir y que la ventana compila con el SDK real.
+Lo que no: como se ve en el telefono. El ajuste usa el alto que mide `CCLabelBMFont` tras fijar el ancho, y eso solo se puede ver en el juego.
+
 ## Lo que no esta probado
 
 - La causa del cierre del juego con muchos objetos (el editor se pausa, no deja entrar a jugar). No se pudo reproducir fuera del telefono. v0.2.3 inserta
