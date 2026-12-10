@@ -84,11 +84,37 @@ faltan y el cuerpo va al grano: de unos 700 caracteres a unos 340-390). Cerrar c
 Lo que se comprobo aqui: que los textos son cortos aun con la advertencia extrema, que dicen lo que tienen que decir y que la ventana compila con el SDK real.
 Lo que no: como se ve en el telefono. El ajuste usa el alto que mide `CCLabelBMFont` tras fijar el ancho, y eso solo se puede ver en el juego.
 
+## Memoria al insertar (v0.2.7)
+
+Con cientos de miles de objetos el juego se cerraba (reporte: desde unos 800000). No hay registro del cierre, asi que la causa no esta demostrada; lo que
+se sabe es que cada objeto del editor es un `GameObject` con su sprite, sus cuadros en el atlas y sus listas, y que Android cierra una app sin aviso cuando su
+memoria pasa del tope (el sistema de memoria baja, `lmkd`; en Android 17 ademas hay un limite por app que cuenta heap + swap). Lo mas probable es memoria. Lo que
+hace el mod desde v0.2.7:
+
+- Mide la huella del proceso (`RssAnon` + `VmSwap` de `/proc/self/status`; la residente si no hay `RssAnon`) antes de cada tanda y saca los KB por objeto de la
+  pendiente entre un punto de referencia (a los 20000 objetos creados, para no contar lo que sube al arrancar) y el momento actual (hacen falta 20000 mas).
+- Frena, guarda lo insertado y pregunta ("Parar aqui" / "Seguir") en tres casos: queda menos memoria libre que la reserva para guardar (como antes, pero la
+  reserva ahora sube con el tamano del nivel: el mayor de 300 MB y cinco veces el texto insertado, cota a ojo); lo que falta, a los KB por objeto medidos, no cabe en la
+  memoria libre mas esa reserva; o la huella ya esta al 97 % de la que tenia el juego en la nota anterior al cerrarse. "Seguir" silencia solo ese aviso.
+- La marca `insercion.pendiente` lleva ahora `ram=` (la huella al anotar con la insercion corriendo; 0 al parar a proposito). Si el juego se cierra y se pulsa
+  Continuar, ese valor es el techo que se uso la vez anterior.
+- `registro.log` lleva en cada linea RAM residente, heap, swap y libre del sistema, y en cada tanda cuanto tardo el ultimo guardado y los KB por objeto medidos.
+
+Lo que se comprobo aqui (`prueba_main`, seccion "memoria"): la lectura de `/proc/self/status` con texto de Android y sin `RssAnon`; que la pendiente no cuenta el
+exceso del arranque; cada tipo de freno y que "Seguir" silencia solo el suyo; que la marca nueva y la de v0.2.6 se leen; y una simulacion de 400 telefonos
+con memoria libre (0.7 a 6.2 GB) y consumo por objeto (1.2 a 6.2 KB) distintos, de 60000 a 2.4 millones de objetos: con el freno ninguno llega a quedarse sin memoria
+y no frena cuando todo cabe con un 10 % de holgura. Quitando el freno la misma simulacion si da telefonos cerrados.
+
+Lo que no: que sea esa la causa del cierre en el S25 FE; que la huella leida en el telefono crezca de forma lineal con los objetos (la simulacion lo supone);
+que la memoria libre del sistema (`MemAvailable`) refleje lo que hace falta para que `lmkd` no cierre el juego, sobre todo con swap comprimido (puede frenar de mas
+o de menos; "Seguir" existe para eso); y cuanta memoria gasta de verdad guardar el nivel (el factor 5 es un supuesto).
+
 ## Lo que no esta probado
 
 - La causa del cierre del juego con muchos objetos (el editor se pausa, no deja entrar a jugar). No se pudo reproducir fuera del telefono. v0.2.3 inserta
-  por tandas que se adaptan a lo que tarda el editor, vigila la memoria libre y escribe cada tanda en `registro.log` antes de hacerla, para que si el juego se
-  cierra quede escrito en cual y con cuanta memoria. Eso reduce el riesgo y deja evidencia, pero no esta demostrado que lo evite.
+  por tandas que se adaptan a lo que tarda el editor y escribe cada tanda en `registro.log` antes de hacerla; v0.2.7 mide la memoria por objeto y frena antes
+  (ver arriba). Eso reduce el riesgo y deja evidencia, pero no esta demostrado que lo evite. Tampoco se sabe si el cierre pasa al insertar o al volver a abrir
+  el nivel ya guardado con todos esos objetos: abrirlo carga todos los objetos a la vez y puede gastar mas que crearlos de a poco.
 - Que el conteo `m_objects` del editor sirva para detectar una insercion a medias en `LevelEditorLayer` de 2.2091. Desde v0.2.5 de ese conteo depende "Continuar".
 - Que `LevelEditorLayer::saveLevel()` seguido de `LocalLevelManager::save(false)` deje de verdad el nivel en el disco dentro del juego. Las dos funciones existen en los
   bindings de 2.2091 para Android y compilan, pero no se probo que escriban lo mismo que el boton Guardar del menu de pausa. Si falla, el mod avisa (una notificacion y una

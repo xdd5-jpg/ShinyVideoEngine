@@ -40,23 +40,39 @@
 
 // ------------------------------------------------------------------ trabajo en segundo plano
 
+// memoria del proceso segun /proc/self/status. La huella es lo que cuenta el sistema contra el juego cuando aprieta la memoria:
+// la del heap (anonima) mas lo que ya paso a swap comprimido. Si no hay RssAnon se usa la residente
+struct MemProceso {
+    long rssKb = 0, anonKb = 0, swapKb = 0;
+    long huellaKb() const { return (anonKb > 0 ? anonKb : rssKb) + swapKb; }
+};
+
+static MemProceso analizarEstado(const std::string& t) {
+    MemProceso m;
+    for (size_t i = 0; i < t.size();) {
+        const char* l = t.c_str() + i;
+        if (!std::strncmp(l, "VmRSS:", 6)) m.rssKb = std::atol(l + 6);
+        else if (!std::strncmp(l, "RssAnon:", 8)) m.anonKb = std::atol(l + 8);
+        else if (!std::strncmp(l, "VmSwap:", 7)) m.swapKb = std::atol(l + 7);
+        const size_t f = t.find('\n', i);
+        if (f == std::string::npos) break;
+        i = f + 1;
+    }
+    return m;
+}
+
+static MemProceso memProceso() {
+    std::ifstream in("/proc/self/status");
+    if (!in) return {};
+    return analizarEstado(std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()));
+}
+
 // registro en disco: cada linea se escribe y se cierra el archivo en el momento, asi lo ultimo que paso queda guardado
 // aunque el juego se cierre de golpe. Lleva la memoria usada y la libre del sistema
 namespace diario {
 
 inline std::mutex mx;
 inline std::string ruta;
-
-inline long ramActualKb() {
-    long kb = 0;
-    if (FILE* f = std::fopen("/proc/self/status", "r")) {
-        char l[256];
-        while (std::fgets(l, sizeof l, f))
-            if (!std::strncmp(l, "VmRSS:", 6)) { kb = std::atol(l + 6); break; }
-        std::fclose(f);
-    }
-    return kb;
-}
 
 inline void iniciar(const std::string& r) {
     std::lock_guard<std::mutex> g(mx);
@@ -81,7 +97,9 @@ inline void escribir(const std::string& m) {
 #endif
     char hora[24];
     std::strftime(hora, sizeof hora, "%Y-%m-%d %H:%M:%S", &tm);
-    std::fprintf(f, "%s  ram %ld MB, libre %ld MB  %s\n", hora, ramActualKb() / 1024, sc::ramLibreKb() / 1024, m.c_str());
+    const MemProceso mem = memProceso();
+    std::fprintf(f, "%s  ram %ld MB (heap %ld, swap %ld), libre %ld MB  %s\n", hora, mem.rssKb / 1024, mem.anonKb / 1024, mem.swapKb / 1024,
+                 sc::ramLibreKb() / 1024, m.c_str());
     std::fclose(f);
 }
 
@@ -586,7 +604,7 @@ struct Insercion {
     int tandas = 0, porTanda = 300;
     int minTanda = 40, maxTanda = 3000;
     double objetivoMs = 14;  // lo que se tolera tardar por cuadro del juego
-    long ramMinKb = 300 * 1024;
+    long reservaMinKb = 300 * 1024;
     bool fin = false;
     std::string error, aviso;
 
@@ -637,7 +655,9 @@ struct Insercion {
         porTanda = std::min(maxTanda, std::max(minTanda, int(std::lround(double(porTanda) * f))));
     }
 
-    bool pocaMemoria(long libreKb) const { return ramMinKb > 0 && libreKb > 0 && libreKb < ramMinKb; }
+    // memoria que se deja libre para guardar el nivel: lo minimo, o cinco veces el texto insertado hasta ahora (guardar lo copia varias
+    // veces). El cinco es una cota a ojo, no una medida
+    long reservaKb() const { return std::max(reservaMinKb, long(pos / 1024) * 5); }
 
     long hechos() const { return previos + creados; }
 
@@ -704,12 +724,14 @@ struct MarcaInsercion {
     long esperados = 0;
     long base = -1;      // objetos que tenia el editor antes de empezar (-1 = no se pudo contar)
     long hechos = 0;
+    long ramKb = 0;      // huella del juego al anotar mientras insertaba; 0 si se anoto al parar a proposito. Si el juego se cierra,
+                         // es lo ultimo que se supo de la memoria antes del cierre
 };
 
 static void escribirMarca(const std::string& ruta, const MarcaInsercion& m) {
     if (ruta.empty()) return;
     std::ofstream out(ruta, std::ios::trunc);
-    out << "SIN1\nesperados=" << m.esperados << "\nbase=" << m.base << "\nhechos=" << m.hechos << "\n";
+    out << "SIN1\nesperados=" << m.esperados << "\nbase=" << m.base << "\nhechos=" << m.hechos << "\nram=" << m.ramKb << "\n";
 }
 
 static bool leerMarca(const std::string& ruta, MarcaInsercion& m) {
@@ -726,6 +748,7 @@ static bool leerMarca(const std::string& ruta, MarcaInsercion& m) {
         if (k == "esperados") m.esperados = v;
         else if (k == "base") m.base = v;
         else if (k == "hechos") m.hechos = v;
+        else if (k == "ram") m.ramKb = v;
     }
     return m.esperados > 0;
 }
@@ -768,6 +791,86 @@ static Reanudacion posicionReanudacion(bool hayMarca, const MarcaInsercion& m, l
     if (presentes != m.hechos)
         r.aviso = "La marca anotaba " + std::to_string(m.hechos) + " y el nivel tiene " + std::to_string(presentes) + "; se sigue desde los " + std::to_string(presentes) + " que de verdad estan.";
     return r;
+}
+
+// Cada objeto que crea el editor gasta memoria y el telefono tiene un tope; cuando se pasa, el sistema cierra el juego sin avisar.
+// Aqui se mide cuanto crece la huella por objeto en esta misma insercion y se frena antes de llegar, con el nivel ya guardado
+enum class Freno { no, pocaLibre, noAlcanza, techoPrevio };
+
+struct MedidorMemoria {
+    long ultimaKb = 0;
+    long creados = 0;            // objetos creados en esta insercion
+    long calentarObjetos = 20000;   // al empezar la huella sube por otras cosas ademas de los objetos: se mide a partir de aqui
+    long ventanaObjetos = 20000;    // y hacen falta al menos estos objetos mas para que la pendiente diga algo
+    long refKb = -1, refCreados = 0;   // primer punto despues de calentar
+    long techoKb = 0;            // huella con la que se cerro el juego la vez anterior (0 = no se sabe)
+    unsigned silenciados = 0;    // frenos que el usuario ya decidio saltarse
+
+    void empezar(long huellaKb, long techo) { ultimaKb = huellaKb; creados = 0; refKb = -1; refCreados = 0; techoKb = techo; silenciados = 0; }
+    void anotar(long huellaKb, long creadosAhora) {
+        ultimaKb = huellaKb; creados = creadosAhora;
+        if (refKb < 0 && creados >= calentarObjetos) { refKb = huellaKb; refCreados = creados; }
+    }
+    void silenciar(Freno f) { silenciados |= 1u << unsigned(f); }
+    bool silenciado(Freno f) const { return (silenciados >> unsigned(f)) & 1u; }
+
+    // KB de huella por objeto creado, entre el punto de referencia y ahora; 0 mientras no haya datos suficientes
+    double kbPorObjeto() const {
+        if (refKb < 0 || creados - refCreados < ventanaObjetos || ultimaKb <= refKb) return 0;
+        return double(ultimaKb - refKb) / double(creados - refCreados);
+    }
+    long faltaKb(long restantes) const { return long(std::ceil(kbPorObjeto() * double(std::max(0L, restantes)))); }
+
+    // libreKb: memoria disponible del sistema; reservaKb: lo que hay que dejar para guardar; proxima: objetos de la siguiente tanda
+    Freno revisar(long libreKb, long reservaKb, long restantes, long proxima) const {
+        if (libreKb > 0 && libreKb < reservaKb && !silenciado(Freno::pocaLibre)) return Freno::pocaLibre;
+        const double k = kbPorObjeto();
+        if (k > 0 && libreKb > 0 && !silenciado(Freno::noAlcanza) && double(faltaKb(restantes)) + double(reservaKb) > double(libreKb))
+            return Freno::noAlcanza;
+        if (techoKb > 0 && !silenciado(Freno::techoPrevio) && double(ultimaKb) + k * double(proxima) >= 0.97 * double(techoKb))
+            return Freno::techoPrevio;
+        return Freno::no;
+    }
+};
+
+struct DatosFreno {
+    long hechos = 0, total = 0, libreKb = 0, huellaKb = 0, techoKb = 0, faltaKb = 0;
+    double kbPorObjeto = 0;
+};
+
+static const char* nombreFreno(Freno f) {
+    switch (f) {
+        case Freno::pocaLibre: return "poca memoria libre";
+        case Freno::noAlcanza: return "la memoria no alcanza para lo que falta";
+        case Freno::techoPrevio: return "cerca de la memoria con la que se cerro antes";
+        default: return "";
+    }
+}
+
+static std::string tituloFreno(Freno f) {
+    switch (f) {
+        case Freno::noAlcanza: return "No alcanza la memoria";
+        case Freno::techoPrevio: return "Cerca de donde se cerro";
+        default: return "Memoria baja";
+    }
+}
+
+static std::string textoFreno(Freno f, const DatosFreno& d) {
+    char b[520];
+    switch (f) {
+        case Freno::noAlcanza:
+            std::snprintf(b, sizeof b, "Cada objeto usa unos %.1f KB de memoria (medido aqui). Faltan %ld: harian falta unos %ld MB y quedan %ld MB libres. Van %ld de %ld. Si sigues, lo probable es que el juego se cierre. Parar deja lo insertado guardado.",
+                          d.kbPorObjeto, d.total - d.hechos, d.faltaKb / 1024, d.libreKb / 1024, d.hechos, d.total);
+            break;
+        case Freno::techoPrevio:
+            std::snprintf(b, sizeof b, "La vez anterior el juego se cerro usando unos %ld MB y ahora usa %ld MB. Van %ld de %ld. Si sigues, puede cerrarse en el mismo punto. Parar deja lo insertado guardado.",
+                          d.techoKb / 1024, d.huellaKb / 1024, d.hechos, d.total);
+            break;
+        default:
+            std::snprintf(b, sizeof b, "Queda poca memoria libre en el telefono (%ld MB). Van %ld de %ld objetos. Si sigues, el juego puede cerrarse. Lo recomendable es parar, guardar el nivel, cerrar otras apps y luego pulsar \"Continuar\".",
+                          d.libreKb / 1024, d.hechos, d.total);
+    }
+    return b;
 }
 
 // advertencia segun cuantos objetos va a tener el nivel; vacia si no hace falta. Sirve para el aviso de "faltan objetos"
@@ -1138,6 +1241,7 @@ protected:
     long antesEditor_ = -1;
     double ultimoMs_ = 0;
     RitmoGuardado ritmo_;
+    MedidorMemoria medidor_;
     int guardados_ = 0, fallosGuardado_ = 0;   // de esta insercion
 
     CCMenuItemSpriteExtra* item(ButtonSprite* s, SEL_MenuHandler h, CCPoint pos) {
@@ -1647,6 +1751,11 @@ protected:
         ritmo_ = RitmoGuardado();
         ritmo_.cadaSeg = std::max(0.0, Mod::get()->getSettingValue<double>("guardar-cada"));
         guardados_ = fallosGuardado_ = 0;
+        // si se sigue una insercion que quedo anotada en pleno trabajo, la memoria de esa nota es hasta donde llego el juego antes de cerrarse
+        MarcaInsercion previa;
+        const long techo = (desde > 0 && leerMarca(rutaDe("insercion.pendiente"), previa)) ? previa.ramKb : 0;
+        medidor_.empezar(memProceso().huellaKb(), techo);
+        if (techo > 0) diario::escribir("la vez anterior el juego se cerro con una huella de " + std::to_string(techo / 1024) + " MB");
         MarcaInsercion m;
         m.esperados = totalIns_;
         m.base = antesEditor_ >= 0 ? antesEditor_ - desde : -1;
@@ -1670,11 +1779,14 @@ protected:
         creados_.clear();
     }
 
-    void guardarMarca() {
+    // enCurso: se anota con la insercion corriendo, y con ella la huella de memoria de ese momento (si el juego se cierra, queda de pista).
+    // Al parar a proposito no se anota: ahi el juego no se cerro por falta de memoria
+    void guardarMarca(bool enCurso) {
         MarcaInsercion m;
         m.esperados = ins_.esperados;
         m.base = antesEditor_ >= 0 ? antesEditor_ - ins_.previos : -1;
         m.hechos = ins_.hechos();
+        if (enCurso) m.ramKb = memProceso().huellaKb();
         escribirMarca(rutaDe("insercion.pendiente"), m);
     }
 
@@ -1701,16 +1813,16 @@ protected:
         return false;
     }
 
-    bool guardarEnDisco() {
+    bool guardarEnDisco(bool enCurso) {
         if (!escribirNivelEnDisco()) return false;
-        guardarMarca();
+        guardarMarca(enCurso);
         return true;
     }
 
     // anotar el progreso: con guardado automatico se guarda el nivel antes; sin el (o si falla) queda solo la marca
-    void guardarProgreso() {
-        if (ritmo_.cadaSeg > 0 && guardarEnDisco()) return;
-        guardarMarca();
+    void guardarProgreso(bool enCurso) {
+        if (ritmo_.cadaSeg > 0 && guardarEnDisco(enCurso)) return;
+        guardarMarca(enCurso);
     }
 
     // quita lo creado en esta vez y deja el disco igual que la memoria. Lo de una insercion anterior se queda y la marca sigue
@@ -1729,35 +1841,39 @@ protected:
         }
     }
 
-    // poca memoria libre: se frena antes de que el sistema cierre el juego y se deja decidir
-    void pausarPorMemoria(long libreKb) {
+    // la memoria no da para seguir: se frena antes de que el sistema cierre el juego, se guarda lo hecho y se deja decidir.
+    // Cada aviso que el usuario salta con "Seguir" no vuelve a salir en esta insercion
+    void frenarPorMemoria(Freno f, long libreKb, long huellaKb) {
         this->unschedule(schedule_selector(ShinyPopup::pasoInsertar));
-        guardarProgreso();
-        diario::escribir("insercion en pausa: poca memoria libre, van " + std::to_string(ins_.hechos()) + " de " + std::to_string(ins_.esperados));
-        char b[420];
-        std::snprintf(b, sizeof b, "Queda poca memoria libre en el telefono (%ld MB). Van %ld de %ld objetos. Si sigues, el juego puede cerrarse. Lo recomendable es parar, guardar el nivel, cerrar otras apps y luego pulsar \"Continuar\".",
-                      libreKb / 1024, ins_.hechos(), ins_.esperados);
-        AvisoPopup::mostrar("Memoria baja", b, "Parar aqui", "Seguir",
-                            [this](bool seguir) {
+        guardarProgreso(false);
+        DatosFreno d;
+        d.hechos = ins_.hechos(); d.total = ins_.esperados; d.libreKb = libreKb; d.huellaKb = huellaKb; d.techoKb = medidor_.techoKb;
+        d.kbPorObjeto = medidor_.kbPorObjeto(); d.faltaKb = medidor_.faltaKb(ins_.esperados - ins_.hechos());
+        diario::escribir(std::string("insercion en pausa: ") + nombreFreno(f) + "; van " + std::to_string(d.hechos) + " de " + std::to_string(d.total));
+        AvisoPopup::mostrar(tituloFreno(f), textoFreno(f, d), "Parar aqui", "Seguir",
+                            [this, f](bool seguir) {
                                 if (seguir) {
-                                    ins_.ramMinKb = 0;
+                                    medidor_.silenciar(f);
+                                    diario::escribir("se sigue pese al aviso de memoria");
                                     this->schedule(schedule_selector(ShinyPopup::pasoInsertar), 0.f);
                                 } else {
-                                    pararInsercion();
+                                    pararInsercion(true);
                                 }
                             });
     }
 
     // se deja lo ya insertado y se conserva la marca para poder continuar despues
-    void pararInsercion() {
+    void pararInsercion(bool porMemoria = false) {
         creados_.clear();
-        guardarProgreso();
+        guardarProgreso(false);
         const long hechos = ins_.hechos(), total = ins_.esperados;
         diario::escribir("insercion detenida con " + std::to_string(hechos) + " de " + std::to_string(total));
         poner(("Insercion detenida: " + std::to_string(hechos) + " de " + std::to_string(total) + " objetos").c_str(), total > 0 ? double(hechos) / double(total) : 0);
         ponerFase(Fase::Listo);
-        FLAlertLayer::create("Insercion detenida",
-                             "Se insertaron " + std::to_string(hechos) + " de " + std::to_string(total) + " objetos y se dejaron en el nivel. Guarda el nivel; cuando quieras, \"Continuar\" sigue desde ahi.", "OK")->show();
+        std::string t = "Se insertaron " + std::to_string(hechos) + " de " + std::to_string(total) + " objetos y se dejaron en el nivel. Guarda el nivel; cuando quieras, \"Continuar\" sigue desde ahi.";
+        if (porMemoria)
+            t += " Si el telefono ya no tiene margen, para el resto hace falta un nivel con menos objetos: baja el limite de objetos y genera de nuevo.";
+        FLAlertLayer::create("Insercion detenida", t, "OK")->show();
     }
 
     // se inserta por tandas para no congelar el juego con un solo createObjectsFromString enorme.
@@ -1776,10 +1892,15 @@ protected:
             return;
         }
         const long libre = sc::ramLibreKb();
-        if (ins_.pocaMemoria(libre)) { pausarPorMemoria(libre); return; }
+        const long huella = memProceso().huellaKb();
+        medidor_.anotar(huella, ins_.creados);
+        const Freno freno = medidor_.revisar(libre, ins_.reservaKb(), ins_.esperados - ins_.hechos(), ins_.porTanda);
+        if (freno != Freno::no) { frenarPorMemoria(freno, libre, huella); return; }
 
-        char linea[200];
-        std::snprintf(linea, sizeof linea, "tanda %d: pide %d (llevo %ld de %ld, la anterior tardo %.0f ms)", ins_.tandas + 1, ins_.porTanda, ins_.hechos(), ins_.esperados, ultimoMs_);
+        char linea[240], kb[40] = "";
+        if (medidor_.kbPorObjeto() > 0) std::snprintf(kb, sizeof kb, ", %.1f KB por objeto", medidor_.kbPorObjeto());
+        std::snprintf(linea, sizeof linea, "tanda %d: pide %d (llevo %ld de %ld, la anterior tardo %.0f ms, el ultimo guardado %.0f ms%s)",
+                      ins_.tandas + 1, ins_.porTanda, ins_.hechos(), ins_.esperados, ultimoMs_, ritmo_.ultimoSeg * 1000.0, kb);
         diario::escribir(linea);
         const sc::Cronometro reloj;
         const bool bien = ins_.paso([this](const std::string& texto) -> long {
@@ -1811,9 +1932,9 @@ protected:
         }
         ins_.ajustar(ultimoMs_);
         if (!ins_.fin && ritmo_.toca(relojGuardado_.seg())) {
-            guardarEnDisco();
+            guardarEnDisco(true);
         } else if (ritmo_.cadaSeg <= 0 && relojGuardado_.seg() > 0.4) {
-            guardarMarca();
+            guardarMarca(true);
             relojGuardado_.reiniciar();
         }
         if (ins_.fin) {
@@ -1830,7 +1951,7 @@ protected:
             // el ultimo guardado deja el nivel completo en el disco; la marca solo se borra si salio bien
             const bool guardaba = ritmo_.cadaSeg > 0;
             const bool guardado = !guardaba || escribirNivelEnDisco();
-            if (guardado) borrarMarca(rutaDe("insercion.pendiente")); else guardarMarca();
+            if (guardado) borrarMarca(rutaDe("insercion.pendiente")); else guardarMarca(false);
             diario::escribir("insercion terminada: " + std::to_string(total) + " de " + std::to_string(ins_.esperados) + " objetos, " + std::to_string(ins_.tandas) + " tandas, " + std::to_string(guardados_) + " guardados" + (guardado ? "" : " (el ultimo fallo)"));
             if (guardaba && !guardado) extra += "\nNo se pudo guardar el nivel al final: guardalo tu desde el menu de pausa.";
             poner(("Insertado: " + std::to_string(total) + " de " + std::to_string(ins_.esperados) + " objetos" + extra).c_str(), 1);

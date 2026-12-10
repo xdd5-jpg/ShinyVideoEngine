@@ -456,16 +456,28 @@ static void t_insercion_adaptativa() {
     }
     {   // memoria
         Insercion in;
-        chequear(in.pocaMemoria(100 * 1024) && !in.pocaMemoria(2000 * 1024) && !in.pocaMemoria(0), "poca memoria libre se detecta; sin dato no se frena");
-        in.ramMinKb = 0;
-        chequear(!in.pocaMemoria(10), "con la comprobacion apagada no frena");
+        const MedidorMemoria vacio;
+        chequear(vacio.revisar(100 * 1024, in.reservaKb(), 0, 0) == Freno::pocaLibre && vacio.revisar(2000 * 1024, in.reservaKb(), 0, 0) == Freno::no &&
+                     vacio.revisar(0, in.reservaKb(), 0, 0) == Freno::no,
+                 "poca memoria libre se detecta; sin dato no se frena");
+        chequear(in.reservaKb() == 300 * 1024, "con poco texto la reserva es la minima");
+        std::string largo(200u << 20, 'x');   // 200 MB de texto de nivel
+        in.nivel = &largo; in.pos = largo.size();
+        chequear(in.reservaKb() == 5L * 200 * 1024, "con un nivel enorme la reserva para guardar crece con el texto", num(double(in.reservaKb() / 1024)) + " MB");
     }
     {   // marca de insercion
         const std::string r = (carpeta / "insercion.pendiente").string();
         MarcaInsercion m; m.esperados = 1234; m.base = 56; m.hechos = 700;
         escribirMarca(r, m);
         MarcaInsercion l;
-        chequear(leerMarca(r, l) && l.esperados == 1234 && l.base == 56 && l.hechos == 700, "la marca de insercion se escribe y se lee");
+        chequear(leerMarca(r, l) && l.esperados == 1234 && l.base == 56 && l.hechos == 700 && l.ramKb == 0, "la marca de insercion se escribe y se lee");
+        m.ramKb = 3100000;
+        escribirMarca(r, m);
+        MarcaInsercion l2;
+        chequear(leerMarca(r, l2) && l2.ramKb == 3100000 && l2.hechos == 700, "la marca lleva la memoria que tenia el juego al anotar");
+        { std::ofstream o(r, std::ios::trunc); o << "SIN1\nesperados=10\nbase=0\nhechos=4\n"; }   // marca de una version anterior
+        MarcaInsercion l3;
+        chequear(leerMarca(r, l3) && l3.hechos == 4 && l3.ramKb == 0, "una marca de la version anterior (sin memoria) se sigue leyendo");
         { std::ofstream o(r, std::ios::trunc); o << "basura\n"; }
         MarcaInsercion x;
         chequear(!leerMarca(r, x), "una marca que no es de ShinyCons se ignora");
@@ -730,6 +742,122 @@ static void t_continuar_tras_cierre() {
     borrarMarca(ruta);
 }
 
+// ---------------------------------------------------------------- memoria
+// un telefono imaginario: la huella crece lineal con cada objeto, la libre baja lo mismo, y si la libre llega a 0 el sistema cierra el juego
+struct TelefonoMemoria {
+    double huellaKb, libreKb, kbObjeto;
+    long creados = 0;
+    void crear(long n) { huellaKb += kbObjeto * double(n); libreKb -= kbObjeto * double(n); creados += n; }
+    bool cerrado() const { return libreKb <= 0; }
+};
+
+static void t_memoria() {
+    std::printf("\n== memoria: frenar antes de que el sistema cierre el juego ==\n");
+    {   // lectura de /proc/self/status
+        const std::string estado = "Name:\tcom.geode.launcher\nVmPeak:\t 9000000 kB\nVmRSS:\t 3145728 kB\nRssAnon:\t 2900000 kB\nRssFile:\t 240000 kB\nVmSwap:\t  500000 kB\nThreads:\t 80\n";
+        const MemProceso m = analizarEstado(estado);
+        chequear(m.rssKb == 3145728 && m.anonKb == 2900000 && m.swapKb == 500000 && m.huellaKb() == 3400000, "se lee RSS, heap y swap; la huella es heap + swap", num(double(m.huellaKb())));
+        const MemProceso sin = analizarEstado("VmRSS:\t 1000 kB\nVmSwap:\t 50 kB");
+        chequear(sin.huellaKb() == 1050, "sin RssAnon se usa la residente", num(double(sin.huellaKb())));
+        chequear(analizarEstado("").huellaKb() == 0 && analizarEstado("sin saltos").huellaKb() == 0, "texto vacio o raro no rompe nada");
+#ifdef __linux__
+        chequear(memProceso().rssKb > 0, "en Linux se puede leer la memoria propia", num(double(memProceso().rssKb / 1024)) + " MB");
+#endif
+    }
+    {   // la pendiente se mide despues de calentar y no cuenta lo que ya habia
+        MedidorMemoria m;
+        m.empezar(1000000, 0);
+        m.anotar(1030000, 5000);     // todavia calentando: 30 MB de otras cosas
+        chequear(m.kbPorObjeto() == 0, "antes de calentar no hay medida");
+        m.anotar(1030000, 20000);    // primer punto de referencia
+        m.anotar(1030000 + 25000, 30000);
+        chequear(m.kbPorObjeto() == 0, "con pocos objetos desde la referencia aun no hay medida");
+        m.anotar(1030000 + 50000, 40000);
+        chequear(std::fabs(m.kbPorObjeto() - 2.5) < 1e-9, "la pendiente son los KB por objeto desde la referencia, sin el exceso del arranque", num(m.kbPorObjeto(), "%.3f"));
+        m.anotar(1000000, 60000);    // la huella bajo (el sistema paso paginas a swap sin contarlas, o se liberaron cosas)
+        chequear(m.kbPorObjeto() == 0, "si la huella no sube no se inventa una medida");
+        m.empezar(500, 0);
+        chequear(m.kbPorObjeto() == 0 && m.creados == 0, "empezar otra insercion borra lo medido");
+    }
+    {   // cada tipo de freno, y que "seguir" lo silencia solo a el
+        MedidorMemoria m;
+        m.empezar(1000000, 0);
+        m.anotar(1000000, 20000); m.anotar(1000000 + 50000, 40000);       // 2.5 KB por objeto
+        const long reserva = 300 * 1024;
+        chequear(m.revisar(200 * 1024, reserva, 500000, 1000) == Freno::pocaLibre, "libre por debajo de la reserva: poca memoria");
+        chequear(m.revisar(2000L * 1024, reserva, 1000000, 1000) == Freno::noAlcanza, "faltan 1 millon de objetos a 2.5 KB y quedan 2 GB: no alcanza");
+        chequear(m.revisar(3000L * 1024, reserva, 1000000, 1000) == Freno::no, "con 3 GB libres lo mismo si alcanza (2.4 GB + reserva)");
+        chequear(m.faltaKb(1000000) == 2500000, "lo que falta se calcula con la pendiente", num(double(m.faltaKb(1000000))));
+        m.silenciar(Freno::noAlcanza);
+        chequear(m.revisar(2000L * 1024, reserva, 1000000, 1000) == Freno::no && m.revisar(200 * 1024, reserva, 1000000, 1000) == Freno::pocaLibre,
+                 "al seguir pese a 'no alcanza' ese aviso no vuelve, pero el de poca memoria si");
+        MedidorMemoria t;
+        t.empezar(2950000, 3000000);
+        t.anotar(2950000, 100);
+        chequear(t.revisar(4000L * 1024, reserva, 500000, 1000) == Freno::techoPrevio, "cerca de la huella con la que se cerro antes: avisa aunque aun no haya pendiente");
+        MedidorMemoria lejos;
+        lejos.empezar(2500000, 3000000);
+        chequear(lejos.revisar(4000L * 1024, reserva, 500000, 1000) == Freno::no, "lejos de esa huella no avisa");
+        t.silenciar(Freno::techoPrevio);
+        chequear(t.revisar(4000L * 1024, reserva, 500000, 1000) == Freno::no, "el aviso de la huella previa tampoco vuelve tras seguir");
+        MedidorMemoria sinLibre;
+        sinLibre.empezar(1000000, 0);
+        sinLibre.anotar(1000000, 20000); sinLibre.anotar(1100000, 60000);
+        chequear(sinLibre.revisar(0, reserva, 1000000, 1000) == Freno::no, "si el sistema no da la memoria libre no se frena por ella");
+    }
+    {   // 400 telefonos simulados con memoria libre y consumo por objeto distintos:
+        //  - si el sistema habria cerrado el juego, el mod tiene que haber frenado antes (la libre nunca llega a 0)
+        //  - si lo que falta cabe con holgura, tiene que terminar sin ningun aviso
+        int cierres = 0, deMas = 0, frenaron = 0, terminaron = 0;
+        std::string ejemplo;
+        for (int semilla = 1; semilla <= 400; semilla++) {
+            sc::Rng g(7000 + semilla);
+            TelefonoMemoria tel;
+            tel.kbObjeto = 1.2 + g.unit() * 5.0;
+            tel.libreKb = (700.0 + g.unit() * 5500.0) * 1024.0;
+            tel.huellaKb = (400.0 + g.unit() * 800.0) * 1024.0;
+            const long total = 60000 + long(g.unit() * 2400000);
+            const std::string texto(size_t(total) * 50, 'x');          // 50 bytes por objeto, para la reserva de guardado
+            const double arranque = (10.0 + g.unit() * 60.0) * 1024.0;  // lo que sube la huella al empezar por otras cosas
+            tel.huellaKb += arranque; tel.libreKb -= arranque;
+            const double libreInicial = tel.libreKb;
+            Insercion in;
+            in.nivel = &texto;
+            MedidorMemoria m;
+            m.empezar(long(tel.huellaKb), 0);
+            bool freno = false;
+            long hechos = 0;
+            while (hechos < total) {
+                in.pos = size_t(hechos) * 50;
+                m.anotar(long(tel.huellaKb), hechos);
+                if (m.revisar(long(tel.libreKb), in.reservaKb(), total - hechos, 1500) != Freno::no) { freno = true; break; }
+                const long n = std::min<long>(total - hechos, 200 + long(g.unit() * 2800));
+                tel.crear(n);
+                hechos += n;
+                if (tel.cerrado()) break;
+            }
+            if (tel.cerrado()) { cierres++; if (ejemplo.empty()) ejemplo = "semilla " + std::to_string(semilla) + " cerro con " + std::to_string(hechos) + " de " + std::to_string(total); }
+            if (freno) {
+                frenaron++;
+                const double reservaFinal = double(std::max(300L * 1024, long(total) * 50 / 1024 * 5));
+                if (tel.kbObjeto * double(total) < libreInicial * 0.9 - reservaFinal) deMas++;
+            } else if (hechos >= total) terminaron++;
+        }
+        chequear(cierres == 0, "con el freno puesto, ninguno de los telefonos simulados se queda sin memoria", std::to_string(frenaron) + " frenaron, " + std::to_string(terminaron) + " terminaron, " + std::to_string(cierres) + " cerrados" + (ejemplo.empty() ? "" : " (" + ejemplo + ")"));
+        chequear(deMas == 0, "no frena cuando todo cabe con un 10% de holgura", std::to_string(deMas) + " frenos de mas");
+        chequear(frenaron > 20 && terminaron > 20, "la simulacion cubre telefonos que no alcanzan y telefonos que si", std::to_string(frenaron) + " / " + std::to_string(terminaron));
+    }
+    {   // textos
+        DatosFreno d; d.hechos = 812345; d.total = 1851974; d.libreKb = 1500L * 1024; d.huellaKb = 3100000; d.techoKb = 3200000; d.kbPorObjeto = 2.73; d.faltaKb = 2840L * 1024;
+        const std::string a = textoFreno(Freno::noAlcanza, d), b = textoFreno(Freno::techoPrevio, d), c = textoFreno(Freno::pocaLibre, d);
+        chequear(contiene(a, "2.7 KB") && contiene(a, "2840 MB") && contiene(a, "1500 MB") && contiene(a, "812345 de 1851974"), "el aviso de memoria dice la medida, lo que falta y lo que queda", a);
+        chequear(contiene(b, "3125 MB") && contiene(b, "3027 MB") && contiene(b, "812345"), "el aviso de la huella previa dice con cuanto se cerro y cuanto lleva", b);
+        chequear(contiene(c, "1500 MB") && contiene(c, "Continuar"), "el aviso de poca memoria sigue diciendo que hacer");
+        chequear(a.size() < 330 && b.size() < 250 && c.size() < 260, "los avisos de memoria son cortos para el telefono", num(double(a.size())) + ", " + num(double(b.size())) + ", " + num(double(c.size())));
+        chequear(tituloFreno(Freno::noAlcanza) != tituloFreno(Freno::techoPrevio) && tituloFreno(Freno::pocaLibre) == "Memoria baja", "cada aviso tiene su titulo");
+    }
+}
+
 int main() {
     carpeta = fs::temp_directory_path() / ("shinycons_prueba_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     fs::create_directories(carpeta);
@@ -742,6 +870,7 @@ int main() {
     t_insercion_adaptativa();
     t_aceleraciones_exactas();
     t_continuar_tras_cierre();
+    t_memoria();
     std::error_code ec;
     fs::remove_all(carpeta, ec);
     std::printf("\nresumen: %d ok, %d fallas\n", bien, mal);
